@@ -15,8 +15,9 @@ PySide6 で画面を作り、PyAV (FFmpeg) で動画をデコードする。モ�
 """
 import queue
 import time
+from collections import deque
 
-from player_core import END_OF_FILE, WRAP, VideoSource, even_size, gpu_format, probe_hw
+from player_core import END_OF_FILE, WRAP, VideoSource, even_size, gpu_format, probe_hw, probe_sw
 from player_frames import BackFiller, Decoder, FrameCache, make_picture
 import player_sdi
 from player_gui_live import LiveMixin
@@ -36,6 +37,10 @@ SPEEDS = [0.1, 0.25, 0.5, 1, 1.5, 2, 4]
 # 解くので 4K 10bit では 60fps 前後が限界で、届かないと再生でコマが落ちる。開くときの短い測定は、
 # 続けて解いたときより 15% ほど速く出るので、その分の余裕を見る。足りなければソフトで解く
 HW_FPS_MARGIN = 1.15
+# ハードウェアデコードがこれ (動画の fps の何倍) に届かないときは、ソフトの速さも測って速いほうを使う。
+# デコードに余裕が無いと、ループの折り返しや再生の開始でキーフレームから読み直す分 (240fps の動画で
+# 数十コマ) がそのまま止まりになり、先読みも貯まらない
+HW_HEADROOM = 2.0
 # 時刻表示の等幅フォント。その OS にないフォント名を先に書くと、Qt が代わりを探すのに
 # 起動時 0.1 秒ほどかかるので、OS ごとにある名前だけを書く。
 MONO_FONT = "Menlo" if IS_MAC else "Consolas"
@@ -175,6 +180,8 @@ class MainWindow(LiveMixin, QMainWindow):
         self.cur_t = 0.0
         self.playing = False
         self.pending = None
+        # pending の後ろに届いているコマ (next_picture が先を見るために受け取ったもの。tick が順に使う)
+        self.ahead = deque()
         self.loop_on = False
         self.point_a = None
         self.point_b = None
@@ -247,7 +254,7 @@ class MainWindow(LiveMixin, QMainWindow):
             self.view_widget = QWidget.createWindowContainer(self.view)
             self.view_widget.setMinimumSize(320, 180)
             self.view_widget.setFocusPolicy(Qt.StrongFocus)
-            # OpenGL の文脈が作れないと initializeGL も呼ばれないので、少し待って確かめる
+            # 描画 (QRhi) を始められないと VideoRenderer.initialize も呼ばれないので、少し待って確かめる
             QTimer.singleShot(4000, self.check_gpu_started)
         else:
             self.view = self.view_widget = CpuView()
@@ -258,7 +265,7 @@ class MainWindow(LiveMixin, QMainWindow):
 
     def check_gpu_started(self):
         if isinstance(self.view, GpuWindow) and not self.view.initialized and self.view.isExposed():
-            self.view.fail("OpenGL を初期化できませんでした")
+            self.view.fail("GPU 描画を始められませんでした")
 
     def fall_back_to_cpu(self, reason):
         """GPU 描画が使えないので CPU 描画に切り替え、開いていた動画を開き直す。"""
@@ -602,15 +609,16 @@ class MainWindow(LiveMixin, QMainWindow):
         self.pix_fmt = gpu_format(src.pix_fmt) if self.view.pixel_format == "yuv" else "bgra"
         self.frame_w, self.frame_h = even_size(self.pix_fmt, src.width, src.height)
         # 再生中のデコードは、間に合えばハードウェアで行う (受け取る形式は色差を交互に並べたもの)。
+        # ただしハードウェアに余裕が少なく (HW_HEADROOM)、ソフトのほうが速ければソフトにする。
         # 一時停止中のコマ送り・シーク (self.src, BackFiller) はソフトのまま
         self.play_fmt, self.hw_decode = self.pix_fmt, False
         if self.view.pixel_format == "yuv" and self.hw_check.isChecked():
             probe = probe_hw(path, src.pix_fmt)
             if probe and probe[1] >= src.fps * HW_FPS_MARGIN:
-                self.play_fmt, self.hw_decode = probe[0], True
+                sw = probe_sw(path, self.pix_fmt) if probe[1] < src.fps * HW_HEADROOM else None
+                if sw is None or sw <= probe[1]:
+                    self.play_fmt, self.hw_decode = probe[0], True
         self.decoder = Decoder(path, self.play_fmt, self.frame_w, self.frame_h, hw=self.hw_decode)
-        if isinstance(self.view, GpuWindow):
-            self.decoder.before_free = self.view.wait_copy
         self.backfill = BackFiller(path, self.pix_fmt, self.frame_w, self.frame_h)
         if isinstance(self.view, GpuWindow):
             self.view.set_color(src.bt709, src.full_range)
@@ -850,6 +858,7 @@ class MainWindow(LiveMixin, QMainWindow):
         self.playing = True
         self.play_btn.setText("一時停止")
         self.pending = None
+        self.ahead.clear()
         self.vsync.reset()
         self.swap_wall = None
         self.lock = None
@@ -868,9 +877,11 @@ class MainWindow(LiveMixin, QMainWindow):
         self.playing = False
         self.timer.stop()
         self.update_sdi_sequence()
-        if self.pending and self.pending[0] >= 0:
-            self.decoder.release(self.pending[0])
+        for slot, _ in [self.pending or (-1, None), *self.ahead]:
+            if slot >= 0:
+                self.decoder.release(slot)
         self.pending = None
+        self.ahead.clear()
         self.decoder.stop()
         if self.cur_slot is not None:
             # 表示中のスロットは返すので、画像を手元にコピーしておく
@@ -1007,13 +1018,34 @@ class MainWindow(LiveMixin, QMainWindow):
         self.update_stats()
 
     def next_picture(self):
-        """再生中に、次に表示する予定のコマ (届いていてまだ時刻になっていないもの)。
+        """再生中に、次の書き換えで表示する予定のコマ (届いていてまだ時刻になっていないもの)。
 
-        GPU 描画はこれを裏のテクスチャへ先に送っておき、次の書き換えでは描くだけにする。
+        GPU 描画はこれを裏のテクスチャへ先に送っておき、次の書き換えでは描くだけにする
+        (外れが続くときに控えるのは VideoRenderer._preload)。
+        次の書き換えで選ばれるのは、その時までに時刻になるコマの最後の 1 つ (tick)。動画の fps が画面の Hz
+        より高いと、届いた順の次のコマ (pending) は飛ばされることがある。デコード側は書き換えの境目の
+        すぐ手前のコマの 1 つ前も保険として送るので、120fps / 240fps を 60Hz で出すときなどは毎回そうなる。
+        そこで後ろに届いているコマも見て (ahead へ受け取っておく)、次の書き換えで選ばれるものを返す。
+        デコードが追いつかず 1 回に 1 コマずつ出しているとき (tick の starving) は pending が出る。
         """
         if not self.playing or self.pending is None or self.pending[0] < 0:
             return None
         slot, t = self.pending
+        if self.decoder.clock.started and time.perf_counter() - self.starved_at >= 0.5:
+            per_swap = self.lock.step if self.lock else self.speed() / self.hz
+            limit = self.pick_time() + self.lookahead() + per_swap     # 次の書き換えで選べる時刻の上限
+            i = 0
+            while t <= limit:
+                if i == len(self.ahead):
+                    got = self.decoder.poll()
+                    if got is None:
+                        break
+                    self.ahead.append(got)
+                nslot, nt = self.ahead[i]
+                i += 1
+                if nslot < 0 or nt > limit:     # 折り返し・終わりの印か、次の書き換えでは選ばれないコマ
+                    break
+                slot, t = nslot, nt
         picture = self.decoder.pictures[slot]
         picture.t = t
         return picture
@@ -1043,7 +1075,7 @@ class MainWindow(LiveMixin, QMainWindow):
         starving = time.perf_counter() - self.starved_at < 0.5
         while True:
             if self.pending is None:
-                self.pending = self.decoder.poll()
+                self.pending = self.ahead.popleft() if self.ahead else self.decoder.poll()
                 if self.pending is None:
                     break
             slot, t = self.pending

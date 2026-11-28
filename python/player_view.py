@@ -1,62 +1,28 @@
-"""動画の表示部分: 拡大縮小・パン・範囲選択・ミニマップ、CPU 描画と GPU (OpenGL) 描画。"""
-import ctypes
-import importlib
-from concurrent.futures import ThreadPoolExecutor
+"""動画の表示部分: 拡大縮小・パン・範囲選択・ミニマップ、CPU 描画と GPU (Qt Quick / QRhi) 描画。"""
 import math
 import os
-import sys
 
 import numpy as np
 from player_core import SEMI, YUV_FORMATS, plane_sizes, texture_scale
 from player_sdi import SEQUENCE, view_transform
-from PySide6.QtCore import QCoreApplication, QEvent, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QSurfaceFormat
-from PySide6.QtOpenGL import QOpenGLWindow
+from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QRectF, QSize, QSizeF, Qt, QTimer
+from PySide6.QtGui import (QColor, QImage, QPainter, QPen, QRhi, QRhiBuffer, QRhiColorAttachment,
+                           QRhiDepthStencilClearValue, QRhiDriverInfo, QRhiGraphicsPipeline, QRhiReadbackDescription,
+                           QRhiReadbackResult, QRhiSampler, QRhiShaderResourceBinding, QRhiShaderStage, QRhiTexture,
+                           QRhiTextureRenderTargetDescription, QRhiTextureSubresourceUploadDescription,
+                           QRhiTextureUploadDescription, QRhiTextureUploadEntry, QRhiVertexInputAttribute,
+                           QRhiVertexInputBinding, QRhiVertexInputLayout, QRhiViewport, QShader)
+from PySide6.QtQuick import QQuickRhiItem, QQuickRhiItemRenderer, QQuickWindow
 from PySide6.QtWidgets import QWidget
 
 MAX_ZOOM = 64          # 全体表示に対する最大倍率
 MINI_W = 220           # ミニマップの幅
-SDI_COLLECT_MS = 10    # 停止中など書き換えが来ないときに、SDI 用に描いた絵の読み出しを頼むまでの待ち
-SDI_PBOS = 4           # SDI 用の読み出しバッファの数
-SDI_CODES_UNIT = 4     # v210 の 2 回目で、1 回目の結果を付けるテクスチャユニット (0〜2 は Y/U/V、3 は作るとき用)
-
-
-def import_gl():
-    """PyOpenGL の GL を読み込む。命令ごとのエラーの確かめ (glGetError) は切ってから読み込む。
-
-    PyOpenGL は標準では GL の命令のたびに glGetError を呼ぶ。glGetError は GPU を待つので、垂直同期で
-    待たされる所 (書き換え 1 回に 1 度) ではドライバによってはその間 CPU を回し続ける。Windows の
-    1080p 再生で、画面側のスレッドの CPU が 1 コマ 15ms (60Hz の 1 コマほぼ全部) から 2ms ほどに減った。
-    シェーダーの失敗は compileProgram が自分で確かめ、無い命令は NullFunctionError になるので、
-    GPU 描画が使えるかの判定 (initializeGL) は変わらない。
-    設定は読み込むときに決まるので、GL を読み込む所はすべてここを通す。
-    環境変数 ZVP_GL_DEBUG=1 で確かめを戻せる (GL のエラーがその場で例外になる)。
-    """
-    if "OpenGL.GL" not in sys.modules and os.environ.get("ZVP_GL_DEBUG") != "1":
-        import OpenGL
-        OpenGL.ERROR_CHECKING = False
-    return importlib.import_module("OpenGL.GL")
-
-
-def gpu_wanted():
-    """GPU 描画を試すか。PyOpenGL が読み込めれば試す (実際に使えるかは GpuWindow が確かめる)。
-
-    OpenGL の文脈を作って確かめると起動が 0.5 秒ほど遅くなるので、ここでは作らない。
-    環境変数 ZVP_RENDERER=cpu で CPU 描画を強制できる。
-    """
-    if os.environ.get("ZVP_RENDERER", "").lower() == "cpu":
-        return False
-    try:
-        import_gl()
-        return True
-    except Exception:
-        return False
 
 
 class ViewBase:
     """表示部分の共通処理: 拡大縮小・パン・範囲選択・ミニマップ・バッジ。
 
-    実際の描画は CpuView (Qt の CPU 描画、ウィジェット) と GpuWindow (OpenGL、専用ウィンドウ) が行う。
+    実際の描画は CpuView (Qt の CPU 描画、ウィジェット) と GpuWindow (Qt Quick / QRhi、専用ウィンドウ) が行う。
     """
 
     renderer = ""
@@ -297,7 +263,7 @@ class ViewBase:
 
 
 class CpuView(ViewBase, QWidget):
-    """Qt の CPU 描画で表示する (OpenGL が使えない PC 向け)。フレームは BGRA。"""
+    """Qt の CPU 描画で表示する (GPU 描画が使えない PC 向け)。フレームは BGRA。"""
 
     renderer = "CPU描画"
     pixel_format = "bgra"
@@ -334,125 +300,6 @@ class CpuView(ViewBase, QWidget):
         if mini:
             p.drawImage(mini, image)
         self.draw_overlays(p, mini)
-
-
-VERTEX_SHADER = """
-#version 120
-attribute vec2 pos;
-attribute vec2 uv;
-varying vec2 v_uv;
-void main() {
-    gl_Position = vec4(pos, 0.0, 1.0);
-    v_uv = uv;
-}
-"""
-
-FRAGMENT_SHADER = """
-#version 120
-uniform sampler2D tex_y;
-uniform sampler2D tex_u;
-uniform sampler2D tex_v;
-uniform mat3 yuv_to_rgb;
-uniform vec3 offset;
-uniform float scale;      // 16bit テクスチャに入った 10/12bit の値を 0〜1 に直す倍率 (8bit は 1)
-uniform float semi;       // 1: 色差を交互に並べた形式 (tex_u に Cb を明るさ、Cr を透明度として持つ)
-varying vec2 v_uv;
-void main() {
-    vec3 yuv = (semi > 0.5 ? vec3(texture2D(tex_y, v_uv).r, texture2D(tex_u, v_uv).ra)
-                           : vec3(texture2D(tex_y, v_uv).r, texture2D(tex_u, v_uv).r, texture2D(tex_v, v_uv).r))
-               * scale - offset;
-    gl_FragColor = vec4(clamp(yuv_to_rgb * yuv, 0.0, 1.0), 1.0);
-}
-"""
-
-
-# SDI 出力用: 出力の 1 行を RGBA8 のテクセルに見立てて、2vuy (8bit) か v210 (10bit) の並びを
-# そのまま書く。読み出した RGBA のバイト列が、そのまま機器へ送る 1 行になる。
-# 行は gl_FragCoord.y の小さい方 (読み出しの先頭) を画像の上にする。
-# RGB は切り詰めずに BT.709 の YUV へ戻すので、BT.709 の動画は YUV のまま (超白なども) 出る。
-# 2vuy は 1 回で描く (stage 0)。v210 は 2 回に分ける: 2 画素ごとに色を変換して 10bit のコード値を
-# 16bit のテクスチャへ書き (stage 1)、それを読んで 6 画素 = 4 語に詰める (stage 2)。
-# 頂点は位置だけ。古い OpenGL (macOS の 2.1) では属性 0 が有効でないと何も描かれないので、
-# 属性を pos 1 つにして必ず 0 番にする
-SDI_VERTEX_SHADER = """
-#version 120
-attribute vec2 pos;
-void main() {
-    gl_Position = vec4(pos, 0.0, 1.0);
-}
-"""
-
-SDI_SHADER = """
-#version 120
-uniform sampler2D tex_y;
-uniform sampler2D tex_u;
-uniform sampler2D tex_v;
-uniform mat3 yuv_to_rgb;
-uniform vec3 offset;
-uniform float scale;
-uniform vec2 out_size;     // 出力の幅・高さ (画素)
-uniform vec4 xform;        // 出力の画素 → 画像の uv: uv = (p - xform.xy) / xform.zw
-uniform float semi;        // 1: 色差を交互に並べた形式 (FRAGMENT_SHADER と同じ)
-uniform float stage;       // 0: 2vuy を詰める / 1: 2 画素ごとの 10bit のコード値 / 2: 1 の結果を v210 に詰める
-uniform sampler2D tex_codes;   // stage 2 で読む、stage 1 の結果 (Y0, Y1, Cb, Cr のコード値 / 1023)
-uniform vec2 codes_size;
-
-vec3 yuv_at(float x, float y) {          // 出力の画素 (x 列目, 上から y 行目) の BT.709 の Y, Cb, Cr
-    vec2 uv = (vec2(x + 0.5, y + 0.5) - xform.xy) / xform.zw;
-    if (x >= out_size.x || uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0)
-        return vec3(0.0);
-    vec3 src = (semi > 0.5 ? vec3(texture2D(tex_y, uv).r, texture2D(tex_u, uv).ra)
-                           : vec3(texture2D(tex_y, uv).r, texture2D(tex_u, uv).r, texture2D(tex_v, uv).r))
-               * scale - offset;
-    vec3 c = yuv_to_rgb * src;
-    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    return vec3(l, (c.b - l) / 1.8556, (c.r - l) / 1.5748);
-}
-
-float code_y(float l, float unit) { return clamp(floor(16.0 * unit + 219.0 * unit * l + 0.5), unit == 4.0 ? 4.0 : 1.0, unit == 4.0 ? 1019.0 : 254.0); }
-float code_c(float c, float unit) { return clamp(floor(128.0 * unit + 224.0 * unit * c + 0.5), unit == 4.0 ? 4.0 : 1.0, unit == 4.0 ? 1019.0 : 254.0); }
-
-vec4 word(float c0, float c1, float c2) {   // 10bit を 3 つ詰めた 32bit (下位から) を 4 バイトに
-    float b0 = mod(c0, 256.0);
-    float b1 = floor(c0 / 256.0) + mod(c1, 64.0) * 4.0;
-    float b2 = floor(c1 / 64.0) + mod(c2, 16.0) * 16.0;
-    float b3 = floor(c2 / 16.0);
-    return vec4(b0, b1, b2, b3) / 255.0;
-}
-
-vec4 pair_at(float x, float y) {          // stage 1 の結果: x 番目の 2 画素の (Y0, Y1, Cb, Cr) のコード値
-    return floor(texture2D(tex_codes, vec2((x + 0.5) / codes_size.x, (y + 0.5) / codes_size.y)) * 1023.0 + 0.5);
-}
-
-void main() {
-    float i = floor(gl_FragCoord.x);
-    float y = floor(gl_FragCoord.y);
-    if (stage > 0.5 && stage < 1.5) {    // 2 画素 (2i, 2i+1) の Y0, Y1 と、2 画素の平均の Cb, Cr を 10bit で書く
-        vec3 p0 = yuv_at(2.0 * i, y), p1 = yuv_at(2.0 * i + 1.0, y);
-        vec2 c = (p0.yz + p1.yz) * 0.5;
-        gl_FragColor = vec4(code_y(p0.x, 4.0), code_y(p1.x, 4.0), code_c(c.x, 4.0), code_c(c.y, 4.0)) / 1023.0;
-        return;
-    }
-    if (stage < 0.5) {                   // 2vuy: Cb Y0 Cr Y1 (2 画素)
-        vec3 p0 = yuv_at(2.0 * i, y), p1 = yuv_at(2.0 * i + 1.0, y);
-        vec2 c = (p0.yz + p1.yz) * 0.5;
-        gl_FragColor = vec4(code_c(c.x, 1.0), code_y(p0.x, 1.0), code_c(c.y, 1.0), code_y(p1.x, 1.0)) / 255.0;
-        return;
-    }
-    // v210 (stage 2): 6 画素 (3 組) を 4 語 (16 バイト) に詰める。色の変換と丸めは stage 1 で 2 画素ごとに
-    // 1 回だけ済ませてあるので、ここは 3 組を読んで詰めるだけ (以前は 1 語ごとに 6 画素とも変換していて、
-    // 4K では GPU が 1 コマ 12 ms かかり画面の描画まで遅れていた)
-    float g = floor(i / 4.0);
-    float w = i - g * 4.0;
-    vec4 q0 = pair_at(g * 3.0, y), q1 = pair_at(g * 3.0 + 1.0, y), q2 = pair_at(g * 3.0 + 2.0, y);
-    float Y0 = q0.x, Y1 = q0.y, Y2 = q1.x, Y3 = q1.y, Y4 = q2.x, Y5 = q2.y;
-    float Cb0 = q0.z, Cr0 = q0.w, Cb1 = q1.z, Cr1 = q1.w, Cb2 = q2.z, Cr2 = q2.w;
-    if (w < 0.5)      gl_FragColor = word(Cb0, Y0, Cr0);
-    else if (w < 1.5) gl_FragColor = word(Y1, Cb1, Y2);
-    else if (w < 2.5) gl_FragColor = word(Cr1, Y3, Cb2);
-    else              gl_FragColor = word(Y4, Cr2, Y5);
-}
-"""
 
 
 def yuv_matrix(bt709, full_range, bits=8):
@@ -529,20 +376,6 @@ def apply_white_balance(matrix, offset, wb):
     return m.astype(np.float32), tuple(float(o - d) for o, d in zip(offset, shift))
 
 
-# 画像全体を指すテクスチャ座標と、出力全体を覆う四角 (描くたびに作らないよう作り置く。書き換えない)
-QUAD_UV = np.array([0, 0, 1, 0, 0, 1, 1, 1], np.float32)
-FULL_QUAD = np.array([-1, -1, 1, -1, -1, 1, 1, 1], np.float32)
-
-
-class TextureSet:
-    """Y / U / V の 3 枚のテクスチャと、いま入っているコマ (key) と形 (layout)。"""
-
-    def __init__(self, textures):
-        self.textures = textures
-        self.layout = None
-        self.key = None
-
-
 def picture_key(pic):
     """どのコマかを表す印。共有メモリのスロットは使い回すので、配列と時刻の組で見分ける。
 
@@ -551,24 +384,648 @@ def picture_key(pic):
     return (id(pic.data), pic.t)
 
 
-class SdiRead:
-    """SDI 用に描いた 1 枚の、GPU からの読み出し。描く → 読み出しを頼む (fence を立てる) → 受け取る。"""
+# ---------- GPU 描画 (Qt Quick / QRhi) ----------
+#
+# 映像は Qt Quick のウィンドウ (GpuWindow) の中の QQuickRhiItem (VideoItem) に描く。Qt の QRhi を通すので、
+# macOS では Metal、Windows では Direct3D で直接描く (OpenGL を使わない)。
+# 描画は GUI のスレッドで行う (QSG_RENDER_LOOP=basic)。描画用のスレッドに分けると、Python の処理が
+# 2 つのスレッドで GIL を取り合ううえ、書き換えの知らせ (frameSwapped) の直後に次のコマを選ぶ流れ
+# (player_vsync) が崩れるため。環境変数は最初の Qt Quick のウィンドウを作る前に読まれる。
+os.environ.setdefault("QSG_RENDER_LOOP", "basic")
 
-    __slots__ = ("pbo", "out", "size", "tag", "repeat", "fb", "width", "height", "fence")
+SDI_COLLECT_MS = 10    # 停止中など書き換えが来ないときに、SDI 用に描いた絵の読み出しを頼むまでの待ち
+SDI_TARGETS = 4        # SDI 用に描く先の数 (描いたもの・読み出し中・送っている途中のものがあるため)
+FLOAT = 4
+PRELOAD_GIVE_UP = 4    # 先に送ったコマがこの回数続けて使われなかったら、先に送るのを控える
+PRELOAD_RETRY = 30     # 控えている間も、この回数に 1 回は送ってみる (当たるようになったら戻す)
 
-    def __init__(self, pbo, out, tag, repeat, fb, width, height):
-        self.pbo, self.out, self.tag, self.repeat = pbo, out, tag, repeat
-        self.fb, self.width, self.height = fb, width, height
-        self.size = width * 4 * height            # RGBA8 で読む
-        self.fence = None
+RHI_NAMES = {
+    QRhi.Implementation.Metal: "Metal",
+    QRhi.Implementation.D3D11: "Direct3D 11",
+    QRhi.Implementation.D3D12: "Direct3D 12",
+    QRhi.Implementation.Vulkan: "Vulkan",
+    QRhi.Implementation.OpenGLES2: "OpenGL",
+}
+# テクスチャの 1 テクセルのバイト数 → 包む QImage の形式 (中身は解釈させず、バイト列のまま渡すため)
+WRAP_FORMATS = {1: QImage.Format_Grayscale8, 2: QImage.Format_Grayscale16, 4: QImage.Format_RGBA8888}
+VS = QRhiShaderResourceBinding.StageFlag.VertexStage
+FS = QRhiShaderResourceBinding.StageFlag.FragmentStage
 
 
-class GpuWindow(ViewBase, QOpenGLWindow):
-    """OpenGL で表示する。YUV の 3 プレーンをテクスチャにして、色変換と拡大縮小を GPU で行う。
+def load_shader(name):
+    """assets/shaders の .qsb (tools/build_shaders.py で作ったもの) を読む。"""
+    from player_brand import asset_path
+    with open(asset_path(os.path.join("shaders", name + ".qsb")), "rb") as f:
+        shader = QShader.fromSerialized(f.read())
+    if not shader.isValid():
+        raise RuntimeError(f"シェーダーを読めません: {name}")
+    return shader
 
-    ウィジェット (QOpenGLWidget) ではなく専用のウィンドウにしているのは、ウィジェットだと
-    描いた絵を Qt がメインウィンドウ全体に合成し直す手間がかかり、120fps に届かないため。
-    このウィンドウは画面へ直接書き換える。メインウィンドウには createWindowContainer で埋め込む。
+
+def gpu_wanted():
+    """GPU 描画を試すか (実際に使えるかは GpuWindow が描き始めるときに確かめる)。
+    環境変数 ZVP_RENDERER=cpu で CPU 描画を強制できる。"""
+    return os.environ.get("ZVP_RENDERER", "").lower() != "cpu"
+
+
+def ndc_rect(rect, width, height):
+    """画面上の rect (論理ピクセル) を、正規化デバイス座標の (x0, y0, x1, y1) に (y は上が +)。"""
+    return (rect.left() / width * 2 - 1, 1 - rect.top() / height * 2,
+            rect.right() / width * 2 - 1, 1 - rect.bottom() / height * 2)
+
+
+def mat4_from3(matrix):
+    """列優先の 3x3 (9 個) を、シェーダーの mat4 (std140、列ごとに vec4) に並べる。"""
+    m = np.zeros((4, 4), np.float32)
+    m[:3, :3] = np.asarray(matrix, np.float32).reshape(3, 3)
+    m[3, 3] = 1
+    return m.reshape(-1)
+
+
+def video_uniforms(corr, matrix, offset, scale, semi, rect):
+    """video.vert / video.frag の一様変数 (std140、176 バイト)。"""
+    return np.concatenate([corr, mat4_from3(matrix), np.array([*offset, 0], np.float32),
+                           np.array([scale, semi, 0, 0], np.float32), np.array(rect, np.float32)]).astype(np.float32)
+
+
+def sdi_uniforms(matrix, offset, scale, semi, stage, out_w, out_h, codes_w, xform, direct=False):
+    """sdi.frag の一様変数 (std140、128 バイト)。direct: v210 のコード値を 2 回目の中で求める。"""
+    return np.concatenate([mat4_from3(matrix), np.array([*offset, 0], np.float32),
+                           np.array([scale, semi, stage, 1.0 if direct else 0.0], np.float32),
+                           np.array([out_w, out_h, codes_w, out_h], np.float32),
+                           np.array(xform, np.float32)]).astype(np.float32)
+
+
+class TextureSet:
+    """Y / U / V (色差を交互に並べた形式は Y / CbCr) のテクスチャと、いま入っているコマ (key) と形 (layout)。"""
+
+    def __init__(self):
+        self.textures = []
+        self.layout = None
+        self.key = None
+        self.srbs = {}          # このテクスチャを使う QRhiShaderResourceBindings (作り置き)
+        self.generation = 0     # テクスチャを作り直した回数 (作り置きの印に使う)
+
+    def release(self):
+        for t in self.textures:
+            t.destroy()
+        for s in self.srbs.values():
+            s.destroy()
+        self.textures, self.srbs = [], {}
+
+
+class SdiTarget:
+    """SDI 用に描く先 1 つ (RGBA8 のテクスチャ)。描く → 読み出しを頼む → 受け取って送る → 空き。"""
+
+    __slots__ = ("tex", "rt", "rpd", "width", "height", "state", "result", "out", "tag", "repeat", "data")
+
+    def __init__(self, rhi, width, height):
+        self.width, self.height = width, height
+        self.tex = rhi.newTexture(QRhiTexture.RGBA8, QSize(width, height), 1, QRhiTexture.RenderTarget)
+        self.tex.create()
+        self.rt = rhi.newTextureRenderTarget(QRhiTextureRenderTargetDescription(QRhiColorAttachment(self.tex)))
+        self.rpd = self.rt.newCompatibleRenderPassDescriptor()
+        self.rt.setRenderPassDescriptor(self.rpd)
+        self.rt.create()
+        self.state = "free"      # free / drawn / reading / sending
+        self.result = self.out = self.tag = self.data = None
+        self.repeat = 1
+
+    def release(self):
+        self.rt.destroy()
+        self.rpd.destroy()
+        self.tex.destroy()
+
+
+class VideoRenderer(QQuickRhiItemRenderer):
+    """VideoItem の中身を描く。描画は GUI のスレッドで行うので、GpuWindow の状態をそのまま読む。"""
+
+    def __init__(self, view):
+        super().__init__()
+        self.view = view
+        self.ready = False
+        self.front = 0          # いま表示しているコマが入っている組
+        self._keep = []         # 送る途中のテクスチャの元データ (QImage と配列)。この書き換えの間は残す
+        self._first = None      # 最初の書き換えで送るもの (頂点など)
+        self.sdi_targets = []   # SdiTarget (いまの SDI の大きさのもの)
+        self.sdi_codes = None   # v210 の 1 回目の書く先 (テクスチャ, 描く先, その記述子, 幅, 高さ, 世代)
+        self.sdi_drawn = None   # 描いて、まだ読み出しを頼んでいない SdiTarget (次の書き換えで頼む)
+        self.sdi_pending = []   # 読み出しを頼んで、まだ受け取っていない SdiTarget (古い順)
+        self.sdi_done = []      # 送り終えた SdiTarget (送るスレッドが足す。次の書き換えで空きに戻す)
+        self.sdi_ps = {}        # SDI 用のパイプライン (描く先の形式ごと)
+        self._uniforms = {}     # 一様変数のバッファごとの、最後に送った中身 (変わらなければ送らない)
+        self._preloaded = None  # 先に送って、まだ使われていないコマの印 (picture_key)
+        self._preload_misses = 0    # 先に送ったコマが続けて使われなかった回数
+        self._preload_skips = 0     # 控えている間に、送らなかった回数
+
+    # ---------- 準備 ----------
+    def initialize(self, cb):
+        if self.ready:
+            return
+        try:
+            self._create()
+            self.ready = True
+            self.view._on_initialized(self.rhi())
+        except Exception as e:
+            self.view.fail(f"{type(e).__name__}: {e}")
+
+    def _create(self):
+        rhi = self.rhi()
+        if rhi is None:
+            raise RuntimeError("Qt の描画 (QRhi) を使えません")
+        info = rhi.driverInfo()
+        name = bytes(info.deviceName).decode(errors="replace")
+        if info.deviceType == QRhiDriverInfo.CpuDevice or "Basic Render" in name or "llvmpipe" in name.lower():
+            raise RuntimeError(f"ソフトウェアの描画です ({name})")
+        for fmt in (QRhiTexture.R8, QRhiTexture.R16, QRhiTexture.RG8, QRhiTexture.RG16, QRhiTexture.RGBA8):
+            if not rhi.isTextureFormatSupported(fmt):
+                raise RuntimeError(f"テクスチャの形式 {fmt.name} を使えません")
+        self.vbuf = rhi.newBuffer(QRhiBuffer.Immutable, QRhiBuffer.VertexBuffer, 8 * FLOAT)
+        self.vbuf.create()
+        self.ubufs = []
+        for _ in range(3):          # 映像、ミニマップ、文字や枠
+            b = rhi.newBuffer(QRhiBuffer.Dynamic, QRhiBuffer.UniformBuffer, 256)
+            b.create()
+            self.ubufs.append(b)
+        self.sdi_ubufs = []         # SDI の 1 回目 (2vuy / v210 のコード値)、2 回目 (v210 に詰める)
+        for _ in range(2):
+            b = rhi.newBuffer(QRhiBuffer.Dynamic, QRhiBuffer.UniformBuffer, 256)
+            b.create()
+            self.sdi_ubufs.append(b)
+        self.samplers = {}
+        for nearest in (False, True):
+            f = QRhiSampler.Nearest if nearest else QRhiSampler.Linear
+            s = rhi.newSampler(f, f, QRhiSampler.None_, QRhiSampler.ClampToEdge, QRhiSampler.ClampToEdge)
+            s.create()
+            self.samplers[nearest] = s
+        # 使わない所に付ける 1×1 のテクスチャ (色差を交互に並べた形式の V など)
+        self.dummy = rhi.newTexture(QRhiTexture.R8, QSize(1, 1))
+        self.dummy.create()
+        self.sets = [TextureSet(), TextureSet()]
+        self.overlay_tex = None
+        self.overlay_srb = None
+        self.overlay_key = None
+
+        rpd = self.renderTarget().renderPassDescriptor()
+        layout = QRhiVertexInputLayout()
+        layout.setBindings([QRhiVertexInputBinding(2 * FLOAT)])
+        layout.setAttributes([QRhiVertexInputAttribute(0, 0, QRhiVertexInputAttribute.Float2, 0)])
+        self.layout = layout
+
+        srb = self._video_srb_for([self.dummy] * 3, False, self.ubufs[0])
+        self.video_ps = self._pipeline("video", srb, rpd)
+        self._layout_srbs = [srb]
+        ov = rhi.newShaderResourceBindings()
+        ov.setBindings([QRhiShaderResourceBinding.uniformBuffer(0, VS, self.ubufs[2]),
+                        QRhiShaderResourceBinding.sampledTexture(1, FS, self.dummy, self.samplers[True])])
+        ov.create()
+        self._layout_srbs.append(ov)
+        blend = QRhiGraphicsPipeline.TargetBlend()
+        blend.enable = True
+        blend.srcColor = QRhiGraphicsPipeline.One
+        blend.dstColor = QRhiGraphicsPipeline.OneMinusSrcAlpha
+        blend.srcAlpha = QRhiGraphicsPipeline.One
+        blend.dstAlpha = QRhiGraphicsPipeline.OneMinusSrcAlpha
+        self.overlay_ps = self._pipeline("overlay", ov, rpd, blend)
+        # v210 の 1 回目 (コード値) を書く浮動小数点のテクスチャ。使えない環境 (OpenGL 2.1 など) では
+        # 2 回目の中でコード値も求める (sdi.frag の params.w)
+        self.sdi_codes_ok = rhi.isTextureFormatSupported(QRhiTexture.RGBA16F)
+        try:
+            self.sdi_shaders = (load_shader("sdi.vert"), load_shader("sdi.frag"))
+        except Exception as e:      # SDI 出力が使えないだけで、画面の表示は続ける
+            print(f"SDI 出力用のシェーダーを用意できません: {e}")
+            self.sdi_shaders = None
+
+        u = rhi.nextResourceUpdateBatch()
+        u.uploadStaticBuffer(self.vbuf, np.array([0, 0, 1, 0, 0, 1, 1, 1], np.float32).tobytes())
+        u.uploadTexture(self.dummy, QImage(1, 1, QImage.Format_Grayscale8))
+        self.corr = np.array(rhi.clipSpaceCorrMatrix().data(), np.float32)
+        u.updateDynamicBuffer(self.ubufs[2], 0, self.corr.nbytes, self.corr.tobytes())
+        self._first = u
+
+    def _set_uniforms(self, u, buf, values):
+        """一様変数のバッファ buf の中身を values (float32 の配列) にする。前と同じなら送らない。
+
+        Dynamic のバッファは送った中身を Qt が書き換えのたびに引き継ぐので、送らなくても前の値のまま。
+        再生中は拡大が変わらない限り同じ値なので、毎回送らずに済む。
+        """
+        data = values.tobytes()
+        if self._uniforms.get(id(buf)) != data:
+            u.updateDynamicBuffer(buf, 0, len(data), data)
+            self._uniforms[id(buf)] = data
+
+    def _pipeline(self, name, srb, rpd, blend=None, vert=None, frag=None):
+        rhi = self.rhi()
+        ps = rhi.newGraphicsPipeline()
+        ps.setTopology(QRhiGraphicsPipeline.TriangleStrip)
+        ps.setShaderStages([QRhiShaderStage(QRhiShaderStage.Vertex, vert or load_shader(name + ".vert")),
+                            QRhiShaderStage(QRhiShaderStage.Fragment, frag or load_shader(name + ".frag"))])
+        if blend is not None:
+            ps.setTargetBlends([blend])
+        ps.setVertexInputLayout(self.layout)
+        ps.setShaderResourceBindings(srb)
+        ps.setRenderPassDescriptor(rpd)
+        if not ps.create():
+            raise RuntimeError(f"描画のパイプラインを作れません ({name})")
+        return ps
+
+    def _video_srb_for(self, textures, nearest, ubuf, codes=None):
+        srb = self.rhi().newShaderResourceBindings()
+        s = self.samplers[nearest]
+        bindings = [QRhiShaderResourceBinding.uniformBuffer(0, VS | FS, ubuf)]
+        bindings += [QRhiShaderResourceBinding.sampledTexture(1 + n, FS, t, s) for n, t in enumerate(textures)]
+        if codes is not None:
+            bindings.append(QRhiShaderResourceBinding.sampledTexture(4, FS, codes, self.samplers[True]))
+        srb.setBindings(bindings)
+        srb.create()
+        return srb
+
+    def _srb(self, index, key, ubuf, codes=None):
+        """テクスチャの組 index を読む作り置きの QRhiShaderResourceBindings。"""
+        tset = self.sets[index]
+        srb = tset.srbs.get(key)
+        if srb is None:
+            textures = list(tset.textures)
+            if len(textures) == 2:          # 色差を交互に並べた形式 (V は使わない)
+                textures.append(self.dummy)
+            srb = self._video_srb_for(textures, self.view.pixelated, ubuf, codes)
+            tset.srbs[key] = srb
+        return srb
+
+    # ---------- テクスチャ ----------
+    def _upload(self, pic, tset, u):
+        """コマの各プレーンを tset のテクスチャへ送る (u に積む)。10/12bit は 16bit。
+
+        プレーンはコピーせずに QImage で包んで渡す。Qt がこの書き換えのうちに GPU へ送る用の
+        メモリへ写すので、元のメモリ (共有メモリのスロット) はこの書き換えが終われば使わない。
+        Y・U・V の形式は 3 枚。色差を交互に並べた形式は 2 枚で、2 枚目は Cb を r、Cr を g とする
+        2 チャンネルのテクスチャにする (シェーダーの semi)。
+        """
+        rhi = self.rhi()
+        bps = YUV_FORMATS[pic.fmt][2]
+        semi = pic.fmt in SEMI
+        layout = (pic.fmt, pic.w, pic.h)
+        sizes = plane_sizes(pic.fmt, pic.w, pic.h)
+        if tset.layout != layout:
+            tset.release()
+            for n, (cols, rows) in enumerate(sizes):
+                two = semi and n == 1
+                fmt = (QRhiTexture.RG8 if two else QRhiTexture.R8) if bps == 1 else \
+                      (QRhiTexture.RG16 if two else QRhiTexture.R16)
+                t = rhi.newTexture(fmt, QSize(cols // (2 if two else 1), rows))
+                if not t.create():
+                    raise RuntimeError("テクスチャを作れません")
+                tset.textures.append(t)
+            tset.layout = layout
+            tset.generation += 1
+        raw = pic.data.reshape(-1)
+        offset = 0
+        for n, (tex, (cols, rows)) in enumerate(zip(tset.textures, sizes)):
+            channels = 2 if semi and n == 1 else 1
+            nbytes = cols * rows * bps
+            plane = raw[offset:offset + nbytes]
+            img = QImage(plane, cols // channels, rows, cols * bps, WRAP_FORMATS[bps * channels])
+            self._keep.append((img, plane))
+            u.uploadTexture(tex, QRhiTextureUploadDescription(
+                QRhiTextureUploadEntry(0, 0, QRhiTextureSubresourceUploadDescription(img))))
+            offset += nbytes
+        tset.key = picture_key(pic)
+
+    def _textures_for(self, pic, u):
+        """pic が入っているテクスチャの組を返す。先に送ってなければ、今の表でない組へ送る。"""
+        v = self.view
+        key = picture_key(pic)
+        if self.sets[self.front].key == key:        # 同じコマの描き直し (拡大や文字の更新)
+            return self.front
+        if self._preloaded is not None:             # 先に送ったコマが使われたか
+            self._preload_misses = 0 if self._preloaded == key else self._preload_misses + 1
+            self._preloaded = None
+        back = 1 - self.front
+        if self.sets[back].key == key:
+            v.preload_hits += 1
+        else:
+            self._upload(pic, self.sets[back], u)
+            v.preload_misses += 1
+        return back
+
+    def _preload(self, cb):
+        """次に表示するコマを裏の組へ先に送っておく (次の書き換えでは描くだけで済む)。
+
+        動画の fps が画面の Hz より高いと、届いた次のコマが次の書き換えでは飛ばされて使われないことがある
+        (デコード側の間引きが効くかは fps と Hz の組み合わせによる)。そのまま送ると 1 コマに 2 回送ることになり、
+        4K 10bit では 1 回 5 ms ほど GUI のスレッドを使う。続けて外れたら控え、ときどき試して当たれば戻す。
+        """
+        v = self.view
+        nxt = v.next_picture() if v.next_picture else None
+        if nxt is None or nxt.fmt not in YUV_FORMATS:
+            return
+        key = picture_key(nxt)
+        back = 1 - self.front
+        if self.sets[back].key == key or self.sets[self.front].key == key:
+            return
+        if self._preload_misses >= PRELOAD_GIVE_UP:
+            self._preload_skips += 1
+            if self._preload_skips % PRELOAD_RETRY:
+                return
+        self._preloaded = key
+        u = self.rhi().nextResourceUpdateBatch()
+        self._upload(nxt, self.sets[back], u)
+        cb.resourceUpdate(u)
+
+    def _overlay(self, image, u):
+        """文字や枠の画像を、変わったときだけテクスチャへ送る。"""
+        key = image.cacheKey()
+        if key == self.overlay_key:
+            return
+        size = image.size()
+        if self.overlay_tex is None or self.overlay_tex.pixelSize() != size:
+            if self.overlay_tex is not None:
+                self.overlay_tex.destroy()
+                self.overlay_srb.destroy()
+            self.overlay_tex = self.rhi().newTexture(QRhiTexture.RGBA8, size)
+            self.overlay_tex.create()
+            srb = self.rhi().newShaderResourceBindings()
+            srb.setBindings([QRhiShaderResourceBinding.uniformBuffer(0, VS, self.ubufs[2]),
+                             QRhiShaderResourceBinding.sampledTexture(1, FS, self.overlay_tex, self.samplers[True])])
+            srb.create()
+            self.overlay_srb = srb
+        self._keep.append(image)
+        u.uploadTexture(self.overlay_tex, image)
+        self.overlay_key = key
+
+    # ---------- 描く ----------
+    def synchronize(self, item):
+        pass
+
+    def render(self, cb):
+        if not self.ready or self.view.failed:
+            return
+        try:
+            self._render(cb)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.view.fail(f"{type(e).__name__}: {e}")
+        finally:
+            self._keep.clear()
+
+    def _render(self, cb):
+        v = self.view
+        rhi = self.rhi()
+        u = rhi.nextResourceUpdateBatch()
+        if self._first is not None:
+            u.merge(self._first)
+            self._first.release()
+            self._first = None
+        rt = self.renderTarget()
+        size = rt.pixelSize()
+        W, H = max(1, v.width()), max(1, v.height())
+        has = v.has_image() and v.picture.fmt in YUV_FORMATS
+        mini = v.minimap_rect() if has else None
+        if has:
+            pic = v.picture
+            self.front = self._textures_for(pic, u)
+            bits = YUV_FORMATS[pic.fmt][3]
+            matrix, offset = v.color_matrix(bits)
+            scale, semi = texture_scale(pic.fmt), 1.0 if pic.fmt in SEMI else 0.0
+            nearest = v.pixelated
+            self._set_uniforms(u, self.ubufs[0],
+                               video_uniforms(self.corr, matrix, offset, scale, semi, ndc_rect(v.image_rect(), W, H)))
+            srbs = [self._srb(self.front, ("main", nearest), self.ubufs[0])]
+            if mini:
+                self._set_uniforms(u, self.ubufs[1],
+                                   video_uniforms(self.corr, matrix, offset, scale, semi, ndc_rect(mini, W, H)))
+                srbs.append(self._srb(self.front, ("mini", nearest), self.ubufs[1]))
+            image = v.overlay_image(mini)
+        else:
+            image = v.placeholder_image()
+        self._overlay(image, u)
+        if self.sdi_drawn is not None:
+            self._read_sdi(u)
+
+        cb.beginPass(rt, QColor(Qt.black), QRhiDepthStencilClearValue(1.0, 0), u)
+        cb.setViewport(QRhiViewport(0, 0, size.width(), size.height()))
+        if has:
+            cb.setGraphicsPipeline(self.video_ps)
+            for srb in srbs:
+                cb.setShaderResources(srb)
+                cb.setVertexInput(0, [(self.vbuf, 0)])
+                cb.draw(4)
+        cb.setGraphicsPipeline(self.overlay_ps)
+        cb.setShaderResources(self.overlay_srb)
+        cb.setVertexInput(0, [(self.vbuf, 0)])
+        cb.draw(4)
+        cb.endPass()
+
+        self._collect_sdi()
+        if has:
+            if v.sdi is not None and self.sdi_shaders is not None:
+                self._send_sdi(cb, matrix, offset, pic.fmt)
+            # 描く命令を出し終えてから、次のコマを裏の組へ送る。次の書き換えの直後 (コマを選んですぐ
+            # 描く所) は描くだけになる
+            self._preload(cb)
+            v.count_painted()
+        if self.sdi_pending or self.sdi_drawn is not None:
+            v._poll_sdi_later(2)
+
+    # ---------- SDI 出力 ----------
+    def _send_sdi(self, cb, matrix, offset, fmt):
+        """拡大中の絵を SDI の解像度で描き、2vuy / v210 に詰める。読み出しは次の書き換えで頼む (_read_sdi)。
+
+        画面と同じテクスチャ (いま表の組) を使うので、画面に出したコマと同じコマが出る。
+        いつ描くかは player_sdi の説明のとおり (順番に並べるときは新しいコマごと、それ以外は機器のコマごと)。
+        描くのと同じ書き換えの間に読み出しまで行うと、4K では GPU の仕事が書き換え 1 回分を超えて画面の
+        書き換えを取りこぼし、SDI へ送るコマも減るので分ける。受け取るのはさらにその後 (_collect_sdi)。
+        """
+        v = self.view
+        out = v.sdi
+        key = v.sdi_state()
+        if key == v._sdi_key:
+            return
+        sequence = out.sequence
+        if sequence:
+            # 新しいコマが出るたびに数え、m 枚に 1 枚を描く。拡大の変化だけでは描かない (次のコマに乗る)
+            if v.serial == v._sdi_seq_serial:
+                return
+            v._sdi_seq_serial = v.serial
+            v._sdi_seq_count += 1
+            if v._sdi_seq_count % sequence[1]:
+                return
+        elif not out.due():
+            if not v._sdi_retry:          # 止まっているときも最後の変化を出すため、後で描き直す
+                v._sdi_retry = True
+                QTimer.singleShot(max(1, math.ceil(out.wait_time() * 1000)), v._sdi_again)
+            return
+        TW, H = out.texels, out.height
+        target = next((t for t in self._sdi_targets_for(TW, H) if t.state == "free"), None)
+        if target is None:                # 送るのが追いつかず、描く先が空いていない
+            return
+        rhi = self.rhi()
+        pic = v.picture
+        so, ox, oy = view_transform(v.width(), v.height(), v.s, v.tx, v.ty, pic.w, pic.h, out.width, H)
+        xform = (ox, oy, pic.w * so, pic.h * so)
+        scale, semi = texture_scale(fmt), 1.0 if fmt in SEMI else 0.0
+        nearest = v.pixelated
+        u = rhi.nextResourceUpdateBatch()
+        ds = QRhiDepthStencilClearValue(1.0, 0)
+        if out.ten_bit and not self.sdi_codes_ok:
+            # 浮動小数点のテクスチャに描けない: 1 回で、コード値を求めながら v210 に詰める
+            self._set_uniforms(u, self.sdi_ubufs[1],
+                               sdi_uniforms(matrix, offset, scale, semi, 2.0, out.width, H, 1, xform, direct=True))
+            srb = self._srb(self.front, ("sdi2", nearest, "direct"), self.sdi_ubufs[1], self.dummy)
+            cb.beginPass(target.rt, QColor(0, 0, 0, 0), ds, u)
+            cb.setGraphicsPipeline(self._sdi_pipeline("rgba8", target.rpd))
+            cb.setViewport(QRhiViewport(0, 0, TW, H))
+            cb.setShaderResources(srb)
+        elif out.ten_bit:
+            # 1 回目: 2 画素ごとに色を変換してコード値を書く。2 回目: それを v210 に詰める
+            ctex, crt, crpd, CW, _, gen = self._sdi_codes_for(TW * 3 // 4, H)
+            self._set_uniforms(u, self.sdi_ubufs[0], sdi_uniforms(matrix, offset, scale, semi, 1.0, out.width, H, CW, xform))
+            self._set_uniforms(u, self.sdi_ubufs[1], sdi_uniforms(matrix, offset, scale, semi, 2.0, out.width, H, CW, xform))
+            srb1 = self._srb(self.front, ("sdi1", nearest), self.sdi_ubufs[0], self.dummy)
+            srb2 = self._srb(self.front, ("sdi2", nearest, gen), self.sdi_ubufs[1], ctex)
+            cb.beginPass(crt, QColor(0, 0, 0, 0), ds, u)
+            cb.setGraphicsPipeline(self._sdi_pipeline("codes", crpd))
+            cb.setViewport(QRhiViewport(0, 0, CW, H))
+            cb.setShaderResources(srb1)
+            cb.setVertexInput(0, [(self.vbuf, 0)])
+            cb.draw(4)
+            cb.endPass()
+            cb.beginPass(target.rt, QColor(0, 0, 0, 0), ds)
+            cb.setGraphicsPipeline(self._sdi_pipeline("rgba8", target.rpd))
+            cb.setViewport(QRhiViewport(0, 0, TW, H))
+            cb.setShaderResources(srb2)
+        else:
+            self._set_uniforms(u, self.sdi_ubufs[0], sdi_uniforms(matrix, offset, scale, semi, 0.0, out.width, H, 1, xform))
+            srb = self._srb(self.front, ("sdi1", nearest), self.sdi_ubufs[0], self.dummy)
+            cb.beginPass(target.rt, QColor(0, 0, 0, 0), ds, u)
+            cb.setGraphicsPipeline(self._sdi_pipeline("rgba8", target.rpd))
+            cb.setViewport(QRhiViewport(0, 0, TW, H))
+            cb.setShaderResources(srb)
+        cb.setVertexInput(0, [(self.vbuf, 0)])
+        cb.draw(4)
+        cb.endPass()
+        out.rendered()
+        v._sdi_key = key
+        target.out = out
+        target.tag, target.repeat = (SEQUENCE, sequence[0]) if sequence else (out.rendered_frame, 1)
+        target.state = "drawn"
+        self.sdi_drawn = target
+        # 書き換えが来ないとき (停止中) は、少し後に読み出しを頼む
+        v._poll_sdi_later(SDI_COLLECT_MS)
+
+    def _sdi_pipeline(self, kind, rpd):
+        """SDI 用のパイプライン。描く先の形式 (RGBA8 / v210 のコード値用の RGBA16F) ごとに 1 つ作る。"""
+        ps = self.sdi_ps.get(kind)
+        if ps is None:
+            srb = self._video_srb_for([self.dummy] * 3, True, self.sdi_ubufs[0], self.dummy)
+            self._layout_srbs.append(srb)
+            ps = self._pipeline("sdi", srb, rpd, vert=self.sdi_shaders[0], frag=self.sdi_shaders[1])
+            self.sdi_ps[kind] = ps
+        return ps
+
+    def _sdi_targets_for(self, width, height):
+        """SDI 用に描く先 (width × height の RGBA8)。大きさが変わったら作り直す。
+
+        送るスレッドへ渡したものは読み出したデータ (SdiTarget.data) の写しを使っているので、
+        テクスチャはすぐ捨ててよい。読み出し中のものは Qt が GPU の仕事を終えてから片付ける。
+        """
+        if self.sdi_targets and (self.sdi_targets[0].width, self.sdi_targets[0].height) != (width, height):
+            for t in self.sdi_targets:
+                t.release()
+            self.sdi_pending = []
+            self.sdi_drawn = None
+            self.sdi_targets = []
+        if not self.sdi_targets:
+            self.sdi_targets = [SdiTarget(self.rhi(), width, height) for _ in range(SDI_TARGETS)]
+        return self.sdi_targets
+
+    def _sdi_codes_for(self, width, height):
+        """v210 の 1 回目 (2 画素ごとのコード値) を書く先。コード値をそのまま持てる浮動小数点のテクスチャ。"""
+        c = self.sdi_codes
+        if c is not None and c[3:5] == (width, height):
+            return c
+        gen = 0
+        if c is not None:
+            c[1].destroy()
+            c[2].destroy()
+            c[0].destroy()
+            gen = c[5] + 1
+        rhi = self.rhi()
+        tex = rhi.newTexture(QRhiTexture.RGBA16F, QSize(width, height), 1, QRhiTexture.RenderTarget)
+        tex.create()
+        rt = rhi.newTextureRenderTarget(QRhiTextureRenderTargetDescription(QRhiColorAttachment(tex)))
+        rpd = rt.newCompatibleRenderPassDescriptor()
+        rt.setRenderPassDescriptor(rpd)
+        rt.create()
+        self.sdi_codes = (tex, rt, rpd, width, height, gen)
+        return self.sdi_codes
+
+    def _read_sdi(self, u):
+        """前に描いた SDI の絵の読み出しを頼む (u に積む。待たない)。"""
+        target, self.sdi_drawn = self.sdi_drawn, None
+        if target.out is not self.view.sdi:
+            target.state = "free"
+            return
+        target.result = QRhiReadbackResult()
+        u.readBackTexture(QRhiReadbackDescription(target.tex), target.result)
+        target.state = "reading"
+        self.sdi_pending.append(target)
+
+    def _collect_sdi(self):
+        """読み出しが終わったものを古い順に受け取り、SDI 出力へ渡す。送り終えたものは空きに戻す。
+
+        読み出しは GPU がその書き換えの仕事を終えると届く (1〜2 回後の書き換え)。届いていないものは
+        待たずに残す。止めた出力のものは捨てる。
+        """
+        while self.sdi_done:
+            t = self.sdi_done.pop()
+            t.data = None
+            t.state = "free"         # 大きさが変わって使わなくなったもの (sdi_targets に無い) はこれで捨てられる
+        current = self.view.sdi
+        while self.sdi_pending:
+            t = self.sdi_pending[0]
+            if t.out is current and t.result.data.isEmpty():
+                break                # 順番を守るため、これより新しいものも待つ
+            self.sdi_pending.pop(0)
+            if t.out is not current:
+                t.state = "free"
+                continue
+            self._submit_sdi(t)
+
+    def _submit_sdi(self, t):
+        data = QByteArray(t.result.data)     # 読み出しの結果は result と一緒に消えるので、持っておく
+        t.result = None
+        out = t.out
+        arr = np.frombuffer(data, np.uint8)
+        if out.accepts_pointer:
+            # 送るスレッドへ渡し、そこから機器のコマへ直接写す。データは送り終えるまで持っておく
+            t.data = (data, arr)
+            t.state = "sending"
+            out.submit_pointer(int(arr.ctypes.data), t.tag, lambda: self.sdi_done.append(t), t.repeat)
+        else:                       # 写しを渡す (確認用の出力など)
+            out.submit(arr.copy(), t.tag, t.repeat)
+            t.state = "free"
+
+
+class VideoItem(QQuickRhiItem):
+    """GpuWindow いっぱいの、映像を描く部分。"""
+
+    def __init__(self, view):
+        super().__init__(view.contentItem())
+        self.view = view
+
+    def createRenderer(self):
+        self.renderer = VideoRenderer(self.view)
+        return self.renderer
+
+
+class GpuWindow(ViewBase, QQuickWindow):
+    """GPU で表示する (Qt Quick + QRhi。macOS は Metal、Windows は Direct3D)。
+
+    YUV のプレーンをテクスチャにして、色変換と拡大縮小をシェーダーで行う (CPU は画素に触らない)。
+    メインウィンドウには createWindowContainer で埋め込む。ウィジェット (QQuickWidget) にしないのは、
+    描いた絵を Qt がメインウィンドウ全体に合成し直す手間がかかるため。
     キー入力とファイルのドロップはこのウィンドウに届くので、key_handler / drop_handler へ渡す。
     """
 
@@ -579,91 +1036,32 @@ class GpuWindow(ViewBase, QOpenGLWindow):
     on_failure = None     # GPU 描画が使えないと分かったときに呼ぶ (理由の文字列を渡す)
     initialized = False
     failed = None
+    sdi_program = None    # SDI 出力を描けるなら True (描き始めたときに分かる)
 
     def __init__(self):
         super().__init__()
-        # 表と裏の入れ替えは画面の書き換え (垂直同期) 1 回ごとにする。Qt の初期値も 1 だが、
-        # コマの選び方 (frameSwapped の直後に次のコマを選ぶ) がこれを前提にしているので明示する
-        fmt = QSurfaceFormat.defaultFormat()
-        fmt.setSwapBehavior(QSurfaceFormat.DoubleBuffer)
-        fmt.setSwapInterval(1)
-        self.setFormat(fmt)
         self._init_view()
+        self.setColor(QColor(Qt.black))
         self.bt709, self.full_range = True, False
         self._color_key = self._color = None   # 色変換の係数の作り置き (color_matrix)
         self.wb = None              # 自動WB の R・G・B の (倍率, ずれ) (入力の表示で使う。white_balance)
-        self.program = None
-        self.sets = []          # テクスチャの組 (表で使う組と、次のコマを先に送っておく裏の組)
-        self.front = 0          # いま表示しているコマが入っている組
         self.next_picture = None    # 次に表示するコマを返す関数 (再生中だけ。先に送っておく)
         self.preload_hits = 0       # 先に送ってあったコマをそのまま描けた回数 (確認用)
         self.preload_misses = 0
-        # 次のコマを転送用バッファへ写すのは裏のスレッドで行う (4K 10bit で 2〜4 ms、GUI を止めない)。
-        # 写している間は (Future, コマ, 送り先の組の番号)
-        self._copier = ThreadPoolExecutor(max_workers=1, thread_name_prefix="texture-copy")
-        self._copying = None
         self.sdi = None             # SDI 出力 (player_sdi.SdiOutput)。あれば拡大中の絵を描いて送る
         self._sdi_key = None        # 最後に送った絵 (コマと拡大の状態)。変わらなければ送り直さない
-        self._sdi_target = None     # (フレームバッファ, テクスチャ, 幅, 高さ, [読み出し用バッファ SDI_PBOS 個])
-        # 読み出しを頼んで、まだ受け取っていないもの (SdiRead、古い順)。終わりの印 (GL の fence) が
-        # 立つまでは開かない (開くと GPU が読み出しを終えるまで画面側が止まるため)
-        self._sdi_pending = []
         self._sdi_poll = False      # 読み出しの終わりを確かめ直す予定があるか
-        self._sdi_codes = None      # v210 の 1 回目の書く先 (フレームバッファ, テクスチャ, 幅, 高さ)
-        self._sdi_drawn = None      # 描いて、まだ読み出しを頼んでいない絵 (SdiRead。次の書き換えで頼む)
-        self._sdi_mapped = set()    # 開いて送るスレッドへ渡している読み出し用バッファ
-        self._sdi_unmap = []        # 送り終えて閉じてよいバッファ (送るスレッドが足す)
         self._sdi_retry = False     # 描けなかった変化を後で描き直す予定があるか
         self._sdi_seq_serial = None   # 順番に並べるとき: 最後に数えた新しいコマ (serial) と、数えた枚数
         self._sdi_seq_count = 0
-        self.sdi_program = None
+        self._overlay = self._overlay_key = None
+        self.item = VideoItem(self)
+        self.sceneGraphError.connect(lambda error, message: self.fail(message))
 
-    _overlay = None
-    _overlay_key = None
-
-    def set_color(self, bt709, full_range):
-        self.bt709, self.full_range = bt709, full_range
-        self.update()
-
-    def initializeGL(self):
-        try:
-            GL = import_gl()
-            from OpenGL.GL import shaders
-            self.GL = GL
-            name = (GL.glGetString(GL.GL_RENDERER) or b"").decode(errors="replace")
-            if "GDI Generic" in name or "llvmpipe" in name.lower() or "Apple Software" in name:
-                raise RuntimeError(f"ソフトウェアの OpenGL です ({name})")
-            self.program = shaders.compileProgram(
-                shaders.compileShader(VERTEX_SHADER, GL.GL_VERTEX_SHADER),
-                shaders.compileShader(FRAGMENT_SHADER, GL.GL_FRAGMENT_SHADER))
-            self.loc = {key: GL.glGetUniformLocation(self.program, key)
-                        for key in ("tex_y", "tex_u", "tex_v", "yuv_to_rgb", "offset", "scale", "semi")}
-            self.attr_pos = GL.glGetAttribLocation(self.program, "pos")
-            self.attr_uv = GL.glGetAttribLocation(self.program, "uv")
-            try:
-                self.sdi_program = shaders.compileProgram(
-                    shaders.compileShader(SDI_VERTEX_SHADER, GL.GL_VERTEX_SHADER),
-                    shaders.compileShader(SDI_SHADER, GL.GL_FRAGMENT_SHADER))
-                self.sdi_loc = {key: GL.glGetUniformLocation(self.sdi_program, key)
-                                for key in ("tex_y", "tex_u", "tex_v", "yuv_to_rgb", "offset", "scale",
-                                            "out_size", "xform", "stage", "tex_codes", "codes_size", "semi")}
-                self.sdi_attr_pos = GL.glGetAttribLocation(self.sdi_program, "pos")
-            except Exception as e:      # SDI 出力が使えないだけで、画面の表示は続ける
-                print(f"SDI 出力用のシェーダーを作れません: {e}")
-                self.sdi_program = None
-            if self.format().swapInterval() != 1:
-                # グラフィックドライバの設定で垂直同期が切られていると、ここで分かる
-                self.renderer = "GPU描画 (垂直同期なし)"
-                print(f"垂直同期が効いていません (swap interval {self.format().swapInterval()})。"
-                      "グラフィックドライバの設定を確認してください")
-            # テクスチャ転送用 (_upload)。[0] はその場で送るとき、[1] は裏のスレッドで写すとき (_preload)
-            self.upload_pbos = [int(b) for b in GL.glGenBuffers(2)]
-            textures = list(GL.glGenTextures(6))
-            self.sets = [TextureSet(textures[:3]), TextureSet(textures[3:])]
-            self.front = 0
-            self.initialized = True
-        except Exception as e:
-            self.fail(f"{type(e).__name__}: {e}")
+    def _on_initialized(self, rhi):
+        self.renderer = f"GPU描画 ({RHI_NAMES.get(rhi.backend(), rhi.backendName())})"
+        self.sdi_program = True if self.item.renderer.sdi_shaders is not None else None
+        self.initialized = True
 
     def fail(self, reason):
         """GPU 描画を使えない。画面側 (on_failure) に CPU 描画へ切り替えてもらう。"""
@@ -673,122 +1071,9 @@ class GpuWindow(ViewBase, QOpenGLWindow):
         if self.on_failure:
             QTimer.singleShot(0, lambda: self.on_failure(reason))
 
-    def _upload(self, pic, tset):
-        """3 つのプレーンを tset のそれぞれの大きさのテクスチャへ、その場で送る。"""
-        ptr = self._map_upload(0, pic.data.nbytes)
-        ctypes.memmove(ptr, pic.data.ctypes.data, pic.data.nbytes)
-        self._textures_from_buffer(0, pic, tset)
-
-    # テクスチャへは、いったん GPU の転送用バッファ (PBO) へまとめて写し、そこから GPU が写す。
-    # 手元のメモリから直接 glTexSubImage2D すると、macOS ではドライバが CPU で写し直すので
-    # 4K 8bit で 7 ms、10bit で 14 ms かかり、4K 10bit 4:2:2 は 60 コマ出せなかった (PBO なら 0.5〜2 ms)。
-    def _map_upload(self, i, nbytes):
-        """転送用バッファ i を nbytes の大きさで開き、書き込む先のアドレスを返す。"""
-        GL = self.GL
-        GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, self.upload_pbos[i])
-        # 中身を捨てて作り直すと、GPU が前のコマをまだ読んでいても待たずに書ける
-        GL.glBufferData(GL.GL_PIXEL_UNPACK_BUFFER, nbytes, None, GL.GL_STREAM_DRAW)
-        ptr = GL.glMapBuffer(GL.GL_PIXEL_UNPACK_BUFFER, GL.GL_WRITE_ONLY)
-        GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, 0)
-        if not ptr:
-            raise RuntimeError("テクスチャ転送用のバッファを開けません")
-        return int(ptr)
-
-    def _textures_from_buffer(self, i, pic, tset):
-        """書き終えた転送用バッファ i を閉じ、そこから tset のテクスチャへ送る。10/12bit は 16bit。
-
-        Y・U・V の形式は 3 枚。色差を交互に並べた形式は 2 枚で、2 枚目は Cb を明るさ、Cr を透明度とする
-        2 チャンネルのテクスチャにする (シェーダーの semi)。
-        """
-        GL = self.GL
-        bps = YUV_FORMATS[pic.fmt][2]
-        kind = GL.GL_UNSIGNED_BYTE if bps == 1 else GL.GL_UNSIGNED_SHORT
-        one = (GL.GL_LUMINANCE if bps == 1 else GL.GL_LUMINANCE16, GL.GL_LUMINANCE, 1)
-        two = (GL.GL_LUMINANCE8_ALPHA8 if bps == 1 else GL.GL_LUMINANCE16_ALPHA16, GL.GL_LUMINANCE_ALPHA, 2)
-        GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, self.upload_pbos[i])
-        GL.glUnmapBuffer(GL.GL_PIXEL_UNPACK_BUFFER)
-        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
-        layout = (pic.fmt, pic.w, pic.h)
-        realloc = tset.layout != layout
-        offset = 0
-        semi = pic.fmt in SEMI
-        for n, (tex, (cols, rows)) in enumerate(zip(tset.textures, plane_sizes(pic.fmt, pic.w, pic.h))):
-            internal, fmt, channels = two if semi and n == 1 else one
-            width = cols // channels               # テクセルの数 (CbCr は 2 つで 1 テクセル)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
-            src = ctypes.c_void_p(offset)          # 転送用バッファの中の位置
-            if realloc:
-                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
-                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
-                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, internal, width, rows, 0, fmt, kind, src)
-            else:
-                GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, width, rows, fmt, kind, src)
-            offset += cols * rows * bps
-        GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, 0)
-        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-        # 既定値に戻す。1 のままだと Qt が文字をテクスチャに書くときに崩れる
-        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
-        tset.layout = layout
-        tset.key = picture_key(pic)
-
-    def wait_copy(self):
-        """裏のスレッドがコマのメモリから写している途中なら、写し終わるまで待つ。
-
-        画面側はコマのスロットを空きに戻す (デコード側が上書きする) 前にこれを呼ぶ (Decoder.before_free)。
-        """
-        if self._copying is not None:
-            self._copying[0].result()
-
-    def _finish_copy(self):
-        """裏のスレッドで写したコマを、テクスチャの組へ送る (写し終わっていなければ待つ)。"""
-        if self._copying is None:
-            return
-        future, pic, index = self._copying
-        self._copying = None
-        future.result()
-        self._textures_from_buffer(1, pic, self.sets[index])
-
-    def _textures_for(self, pic):
-        """pic が入っているテクスチャの組を返す。先に送ってなければ、今の表でない組へ送る。"""
-        self._finish_copy()
-        key = picture_key(pic)
-        if self.sets[self.front].key == key:        # 同じコマの描き直し (拡大や文字の更新)
-            return self.front
-        back = 1 - self.front
-        if self.sets[back].key == key:
-            self.preload_hits += 1
-        else:
-            self._upload(pic, self.sets[back])
-            self.preload_misses += 1
-        return back
-
-    def _preload(self):
-        """次に表示するコマを裏の組へ先に送っておく (次の書き換えでは描くだけで済む)。
-
-        転送用バッファへ写すのは裏のスレッドで始め、テクスチャへ送るのは次に描くとき (_finish_copy)。
-        """
-        nxt = self.next_picture() if self.next_picture else None
-        if nxt is None or nxt.fmt not in YUV_FORMATS or self._copying is not None:
-            return
-        index = 1 - self.front
-        if self.sets[index].key == picture_key(nxt) or self.sets[self.front].key == picture_key(nxt):
-            return
-        self.sets[index].key = None                  # 写し終わるまで、この組の中身は使えない
-        ptr = self._map_upload(1, nxt.data.nbytes)
-        # ctypes.memmove は写している間 GIL を手放すので、GUI のスレッドと並んで動く
-        future = self._copier.submit(ctypes.memmove, ptr, nxt.data.ctypes.data, nxt.data.nbytes)
-        self._copying = (future, nxt, index)
-
-    def _quad(self, rect):
-        """画面上の rect (論理ピクセル) に画像全体を描く。"""
-        GL = self.GL
-        W, H = self.width(), self.height()
-        x0, x1 = rect.left() / W * 2 - 1, rect.right() / W * 2 - 1
-        y0, y1 = 1 - rect.top() / H * 2, 1 - rect.bottom() / H * 2
-        pos = np.array([x0, y0, x1, y0, x0, y1, x1, y1], np.float32)
-        GL.glVertexAttribPointer(self.attr_pos, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, pos)
-        GL.glVertexAttribPointer(self.attr_uv, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, QUAD_UV)
-        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+    def set_color(self, bt709, full_range):
+        self.bt709, self.full_range = bt709, full_range
+        self.update()
 
     def color_matrix(self, bits):
         """YUV → RGB の係数とオフセット (自動WB 込み)。入れるものが変わったときだけ計算し直す。
@@ -801,63 +1086,51 @@ class GpuWindow(ViewBase, QOpenGLWindow):
             self._color_key = key
         return self._color
 
-    def paintGL(self):
-        if not self.initialized:
-            return
-        p = QPainter(self)
-        if not self.has_image() or self.picture.fmt not in YUV_FORMATS:
-            p.fillRect(self.area(), Qt.black)
-            return self.draw_placeholder(p)
-        mini = self.minimap_rect()
-        p.beginNativePainting()
-        GL = self.GL
-        dpr = self.devicePixelRatioF()
-        GL.glViewport(0, 0, round(self.width() * dpr), round(self.height() * dpr))
-        GL.glClearColor(0, 0, 0, 1)
-        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-        GL.glDisable(GL.GL_BLEND)
-        self.front = self._textures_for(self.picture)
-        GL.glUseProgram(self.program)
-        fmt = self.picture.fmt
-        bits = YUV_FORMATS[fmt][3]
-        matrix, offset = self.color_matrix(bits)
-        GL.glUniformMatrix3fv(self.loc["yuv_to_rgb"], 1, GL.GL_FALSE, matrix)
-        GL.glUniform3f(self.loc["offset"], *offset)
-        # 16bit テクスチャは 65535 を 1 として読めるので、bits ビットの最大値が 1 になるよう直す
-        GL.glUniform1f(self.loc["scale"], texture_scale(fmt))
-        GL.glUniform1f(self.loc["semi"], 1.0 if fmt in SEMI else 0.0)
-        filt = GL.GL_NEAREST if self.pixelated else GL.GL_LINEAR
-        textures = list(self.sets[self.front].textures)
-        if fmt in SEMI:
-            # 色差を交互に並べた形式は 2 枚しか使わない。3 枚目に中身の無いテクスチャを付けたままだと
-            # (シェーダーは読まないが) ドライバが警告を出すので、色差のテクスチャを付けておく
-            textures[2] = textures[1]
-        for unit, (tex, name) in enumerate(zip(textures, ("tex_y", "tex_u", "tex_v"))):
-            GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
-            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, filt)
-            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, filt)
-            GL.glUniform1i(self.loc[name], unit)
-        GL.glEnableVertexAttribArray(self.attr_pos)
-        GL.glEnableVertexAttribArray(self.attr_uv)
-        self._quad(self.image_rect())
-        if mini:
-            self._quad(mini)
-        GL.glDisableVertexAttribArray(self.attr_pos)
-        GL.glDisableVertexAttribArray(self.attr_uv)
-        if self.sdi is not None:
-            self._send_sdi(matrix, offset, fmt)
-        GL.glUseProgram(0)
-        for unit in range(3):
-            GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-        GL.glActiveTexture(GL.GL_TEXTURE0)
-        # 描く命令を出し終えてから、次のコマを裏の組へ送る。GPU が今のコマを描いている間に
-        # 送れるので、次の書き換えの直後 (コマを選んですぐ描く所) は描くだけになる
-        self._preload()
-        p.endNativePainting()
-        self.count_painted()
-        p.drawImage(0, 0, self.overlay_image(mini))
+    def update(self):
+        self.item.update()
+
+    def render_soon(self):
+        """すぐ描き直す。update() は Windows では 5 ms ほど待ってから描くため、144Hz では
+        書き換え 1 回分 (6.9 ms) に間に合わない。描画の要求を直接イベントとして送る。"""
+        self.item.update()
+        QCoreApplication.postEvent(self, QEvent(QEvent.UpdateRequest))
+
+    def grabFramebuffer(self):
+        """いまの画面の絵 (確かめる道具用)。"""
+        return self.grabWindow()
+
+    def resizeEvent(self, e):
+        self.item.setSize(QSizeF(self.width(), self.height()))
+        super().resizeEvent(e)
+
+    # ---------- 文字や枠 ----------
+    def _paint_image(self, key, paint):
+        """文字や枠 (paint) を描いた透明な画像。中身が変わったときだけ描き直す。
+
+        毎コマ QPainter で文字を描くと 1.5 ms ほどかかり、144Hz (1 回 6.9 ms) では重い。
+        同じ画像のままならテクスチャへも送り直さない (VideoRenderer._overlay)。
+        """
+        dpr = self.devicePixelRatio()
+        key = (self.width(), self.height(), dpr) + key
+        if key != self._overlay_key:
+            image = QImage(max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr)),
+                           QImage.Format_RGBA8888_Premultiplied)
+            image.setDevicePixelRatio(dpr)
+            image.fill(Qt.transparent)
+            painter = QPainter(image)
+            paint(painter)
+            painter.end()
+            self._overlay, self._overlay_key = image, key
+        return self._overlay
+
+    def overlay_image(self, mini):
+        key = (self.stats_text, self.stats_warn, round(self.zoom_level(), 2),
+               None if self.sel is None else self.sel.getRect(),
+               None if mini is None else (round(self.s, 6), round(self.tx, 1), round(self.ty, 1)))
+        return self._paint_image(key, lambda p: self.draw_overlays(p, mini))
+
+    def placeholder_image(self):
+        return self._paint_image(("placeholder", self.placeholder), self.draw_placeholder)
 
     # ---------- SDI 出力 ----------
     def sdi_state(self):
@@ -865,251 +1138,18 @@ class GpuWindow(ViewBase, QOpenGLWindow):
         return (self.serial, round(self.s, 9), round(self.tx, 3), round(self.ty, 3), self.width(), self.height(),
                 self.pixelated, self.bt709, self.full_range, self.wb, id(self.sdi))
 
-    def _send_sdi(self, matrix, offset, fmt):
-        """拡大中の絵を SDI の解像度で描き、2vuy / v210 に詰めて読み出し、SDI 出力へ渡す。
-
-        画面と同じテクスチャ (いま表の組) を使うので、画面に出したコマと同じコマが出る。
-        いつ描くかは player_sdi の説明のとおり (順番に並べるときは新しいコマごと、それ以外は機器のコマごと)。
-        読み出し (4K では GPU で 5 ms ほど) は描いたコマでは頼まず、次の書き換えで頼む (_read_sdi)。
-        描くのと同じ書き換えの間に読み出しまで行うと、4K では GPU の仕事が 1 回分 (120Hz で 8.3 ms) を
-        超えて画面の書き換えを取りこぼし、SDI へ送るコマも減っていた。受け取るのはさらにその後 (_collect_sdi)。
-        """
-        if self.sdi_program is None:
-            return
-        self._read_sdi()
-        self._collect_sdi()
-        self._unmap_sdi()
-        out = self.sdi
-        key = self.sdi_state()
-        if key == self._sdi_key:
-            return
-        sequence = out.sequence
-        if sequence:
-            # 新しいコマが出るたびに数え、m 枚に 1 枚を描く。拡大の変化だけでは描かない (次のコマに乗る)
-            if self.serial == self._sdi_seq_serial:
-                return
-            self._sdi_seq_serial = self.serial
-            self._sdi_seq_count += 1
-            if self._sdi_seq_count % sequence[1]:
-                return
-        elif not out.due():
-            if not self._sdi_retry:          # 止まっているときも最後の変化を出すため、後で描き直す
-                self._sdi_retry = True
-                QTimer.singleShot(max(1, math.ceil(out.wait_time() * 1000)), self._sdi_again)
-            return
-        fb, _, TW, H, pbos = self._sdi_target_for(out.texels, out.height)
-        busy = self._sdi_mapped | {r.pbo for r in self._sdi_pending}
-        if self._sdi_drawn is not None:
-            busy.add(self._sdi_drawn.pbo)
-        pbo = next((b for b in pbos if b not in busy), None)
-        if pbo is None:                  # 送るのが追いつかず、読み出し用バッファが空いていない
-            return
-        GL = self.GL
-        so, ox, oy = view_transform(self.width(), self.height(), self.s, self.tx, self.ty,
-                                    self.picture.w, self.picture.h, out.width, H)
-        GL.glUseProgram(self.sdi_program)
-        loc = self.sdi_loc
-        GL.glUniformMatrix3fv(loc["yuv_to_rgb"], 1, GL.GL_FALSE, matrix)
-        GL.glUniform3f(loc["offset"], *offset)
-        GL.glUniform1f(loc["scale"], texture_scale(fmt))
-        GL.glUniform1f(loc["semi"], 1.0 if fmt in SEMI else 0.0)
-        for unit, name in enumerate(("tex_y", "tex_u", "tex_v")):
-            GL.glUniform1i(loc[name], unit)
-        GL.glUniform1i(loc["tex_codes"], SDI_CODES_UNIT)
-        GL.glUniform2f(loc["out_size"], out.width, H)
-        GL.glUniform4f(loc["xform"], ox, oy, self.picture.w * so, self.picture.h * so)
-        GL.glEnableVertexAttribArray(self.sdi_attr_pos)
-        GL.glVertexAttribPointer(self.sdi_attr_pos, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, FULL_QUAD)
-        if out.ten_bit:
-            # 1 回目: 2 画素ごとに色を変換してコード値を書く。2 回目: それを v210 に詰める
-            cfb, ctex, CW = self._sdi_codes_for(TW * 3 // 4, H)     # 1 語 = 1.5 画素、2 画素で 1 組
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, cfb)
-            GL.glViewport(0, 0, CW, H)
-            GL.glUniform1f(loc["stage"], 1.0)
-            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fb)
-            GL.glViewport(0, 0, TW, H)
-            GL.glActiveTexture(GL.GL_TEXTURE0 + SDI_CODES_UNIT)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, ctex)
-            GL.glUniform2f(loc["codes_size"], CW, H)
-            GL.glUniform1f(loc["stage"], 2.0)
-            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-            GL.glActiveTexture(GL.GL_TEXTURE0)
-        else:
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fb)
-            GL.glViewport(0, 0, TW, H)
-            GL.glUniform1f(loc["stage"], 0.0)
-            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
-        GL.glDisableVertexAttribArray(self.sdi_attr_pos)
-        GL.glFlush()                     # 描く命令は今の書き換えのうちに GPU へ送る
-        # 画面へ描く状態に戻す
-        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.defaultFramebufferObject())
-        dpr = self.devicePixelRatioF()
-        GL.glViewport(0, 0, round(self.width() * dpr), round(self.height() * dpr))
-        out.rendered()
-        self._sdi_key = key
-        tag, repeat = (SEQUENCE, sequence[0]) if sequence else (out.rendered_frame, 1)
-        self._sdi_drawn = SdiRead(pbo, out, tag, repeat, fb, TW, H)
-        # 書き換えが来ないとき (停止中) は、少し後に読み出しを頼む
-        self._poll_sdi_later(SDI_COLLECT_MS)
-
-    def _read_sdi(self):
-        """前に描いた SDI の絵の読み出しを頼む (GPU のバッファへ。待たない)。OpenGL の文脈が今のときに呼ぶ。"""
-        read, self._sdi_drawn = self._sdi_drawn, None
-        if read is None or read.out is not self.sdi:
-            return
-        GL = self.GL
-        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, read.fb)
-        GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 4)
-        GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, read.pbo)
-        GL.glReadPixels(0, 0, read.width, read.height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, ctypes.c_void_p(0))
-        GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, 0)
-        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, self.defaultFramebufferObject())
-        read.fence = self._fence()
-        self._sdi_pending.append(read)
-        self._poll_sdi_later(2)
-
-    def _sdi_target_for(self, width, height):
-        """SDI 用に描く先 (width × height の RGBA8 テクスチャを付けたフレームバッファ) と読み出し用バッファ。
-        大きさが変わったら作り直す。"""
-        target = self._sdi_target
-        if target is not None and target[2:4] == (width, height):
-            return target
-        GL = self.GL
-        if target is not None:
-            GL.glDeleteFramebuffers(1, [target[0]])
-            GL.glDeleteTextures([target[1]])
-            GL.glDeleteBuffers(len(target[4]), target[4])
-        tex = GL.glGenTextures(1)
-        # ユニット 0〜2 には Y / U / V が付いているので、空いているユニットで作る
-        GL.glActiveTexture(GL.GL_TEXTURE3)
-        GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
-        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, width, height, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, None)
-        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-        GL.glActiveTexture(GL.GL_TEXTURE0)
-        fb = GL.glGenFramebuffers(1)
-        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fb)
-        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, tex, 0)
-        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.defaultFramebufferObject())
-        # 読み出し中のもの・送るスレッドが使っているものがあるので、いくつかを順に使う
-        pbos = [int(b) for b in GL.glGenBuffers(SDI_PBOS)]
-        for b in pbos:
-            GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, b)
-            GL.glBufferData(GL.GL_PIXEL_PACK_BUFFER, width * 4 * height, None, GL.GL_STREAM_READ)
-        GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, 0)
-        self._sdi_target = (fb, tex, width, height, pbos)
-        return self._sdi_target
-
-    def _sdi_codes_for(self, width, height):
-        """v210 の 1 回目 (2 画素ごとのコード値) を書く先。16bit の RGBA テクスチャを付けたフレームバッファ。"""
-        target = self._sdi_codes
-        if target is not None and target[2:4] == (width, height):
-            return target[0], target[1], width
-        GL = self.GL
-        if target is not None:
-            GL.glDeleteFramebuffers(1, [target[0]])
-            GL.glDeleteTextures([target[1]])
-        tex = GL.glGenTextures(1)
-        GL.glActiveTexture(GL.GL_TEXTURE0 + SDI_CODES_UNIT)
-        GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
-        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
-        # 10bit のコード値を 4 つ (Y0, Y1, Cb, Cr) 持つ (8bit では足りない)
-        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA16, width, height, 0, GL.GL_RGBA, GL.GL_UNSIGNED_SHORT, None)
-        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-        GL.glActiveTexture(GL.GL_TEXTURE0)
-        fb = GL.glGenFramebuffers(1)
-        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fb)
-        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, tex, 0)
-        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.defaultFramebufferObject())
-        self._sdi_codes = (fb, tex, width, height)
-        return fb, tex, width
-
-    def _fence(self):
-        """ここまでの GPU の命令が終わったら立つ印。使えない環境では None (開くときに待つ)。"""
-        GL = self.GL
-        try:
-            fence = GL.glFenceSync(GL.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
-        except Exception:                # OpenGL 3.2 / ARB_sync が無い
-            return None
-        GL.glFlush()                     # 命令を GPU へ送り出す (送らないと印がいつまでも立たない)
-        return fence
-
-    def _fence_done(self, fence):
-        """印が立ったか (待たずに確かめる)。印が無い (fence を使えない環境) ときは立ったとみなす。"""
-        if fence is None:
-            return True
-        GL = self.GL
-        return GL.glClientWaitSync(fence, 0, 0) in (GL.GL_ALREADY_SIGNALED, GL.GL_CONDITION_SATISFIED)
-
-    def _collect_sdi(self):
-        """読み出しが終わったものを古い順に受け取り、SDI 出力へ渡す。OpenGL の文脈が今のときに呼ぶ。
-
-        まだ終わっていないものは開かずに残す (開くと終わるまで画面側が止まり、4K では 80 ms も止まって
-        画面のコマが遅れ、SDI へ送るコマも減っていた)。止めた出力のものは捨てる。
-        """
-        GL = self.GL
-        while self._sdi_pending:
-            read = self._sdi_pending[0]
-            current = read.out is self.sdi
-            if current and not self._fence_done(read.fence):
-                break                    # 順番を守るため、これより新しいものも待つ
-            self._sdi_pending.pop(0)
-            if read.fence is not None:
-                GL.glDeleteSync(read.fence)
-            if current:
-                self._submit_sdi(read)
-
-    def _submit_sdi(self, read):
-        """読み出しを終えたバッファを開き、SDI 出力へ渡す。"""
-        GL = self.GL
-        GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, read.pbo)
-        ptr = GL.glMapBuffer(GL.GL_PIXEL_PACK_BUFFER, GL.GL_READ_ONLY)
-        out, pbo = read.out, read.pbo
-        if ptr and out.accepts_pointer:
-            # 開いたまま送るスレッドへ渡し、そこから機器のコマへ直接写す。閉じるのは送り終えてから
-            self._sdi_mapped.add(pbo)
-            out.submit_pointer(int(ptr), read.tag, lambda: self._sdi_unmap.append(pbo), read.repeat)
-        elif ptr:                       # 写しを渡す (確認用の出力など)
-            data = np.ctypeslib.as_array((ctypes.c_uint8 * read.size).from_address(int(ptr))).copy()
-            GL.glUnmapBuffer(GL.GL_PIXEL_PACK_BUFFER)
-            out.submit(data, read.tag, read.repeat)
-        GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, 0)
-
-    def _unmap_sdi(self):
-        """送り終えた読み出し用バッファを閉じる。OpenGL の文脈が今のときに呼ぶ。"""
-        if not self._sdi_unmap:
-            return
-        GL = self.GL
-        while self._sdi_unmap:
-            pbo = self._sdi_unmap.pop()
-            GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, pbo)
-            GL.glUnmapBuffer(GL.GL_PIXEL_PACK_BUFFER)
-            self._sdi_mapped.discard(pbo)
-        GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, 0)
-
     def _poll_sdi_later(self, ms):
         if not self._sdi_poll:
             self._sdi_poll = True
             QTimer.singleShot(ms, self._collect_sdi_later)
 
     def _collect_sdi_later(self):
-        """書き換えを待たずに、読み出しを受け取り、送り終えたバッファを閉じる。まだ終わっていない
-        読み出しがあれば、少し後に確かめ直す。"""
+        """書き換えが来ないとき (停止中) にも、読み出しを頼み・受け取り・送り終えたものを空きに戻せるよう
+        描き直す (それらは描くときに行う)。"""
         self._sdi_poll = False
-        if (self._sdi_drawn or self._sdi_pending or self._sdi_unmap) and self.initialized:
-            self.makeCurrent()
-            self._read_sdi()
-            self._collect_sdi()
-            self._unmap_sdi()
-            self.doneCurrent()
-        if self._sdi_pending:
-            self._poll_sdi_later(2)
+        r = getattr(self.item, "renderer", None)
+        if r is not None and (r.sdi_drawn is not None or r.sdi_pending or r.sdi_done):
+            self.update()
 
     def _sdi_again(self):
         self._sdi_retry = False
@@ -1121,35 +1161,10 @@ class GpuWindow(ViewBase, QOpenGLWindow):
         self.sdi = output
         self._sdi_key = None              # 古い出力の読み出しは、受け取るときに捨てる
         self.update()
-        # 止めた出力が送り終えたバッファを閉じる (呼んだ側が古い出力を閉じた後)
+        # 止めた出力が送り終えたものを空きに戻す (呼んだ側が古い出力を閉じた後)
         QTimer.singleShot(50, self._collect_sdi_later)
 
-    def overlay_image(self, mini):
-        """文字や枠 (draw_overlays) を描いた透明な画像。中身が変わったときだけ描き直す。
-
-        毎コマ QPainter で文字を描くと 1.5 ms ほどかかり、144Hz (1 回 6.9 ms) では重い。
-        同じ画像を渡し続ければ Qt は GPU 上のテクスチャを使い回すので、ほぼ手間がかからない。
-        """
-        dpr = self.devicePixelRatio()
-        key = (self.width(), self.height(), dpr, self.stats_text, self.stats_warn, round(self.zoom_level(), 2),
-               None if self.sel is None else self.sel.getRect(),
-               None if mini is None else (round(self.s, 6), round(self.tx, 1), round(self.ty, 1)))
-        if key != self._overlay_key:
-            image = QImage(round(self.width() * dpr), round(self.height() * dpr), QImage.Format_ARGB32_Premultiplied)
-            image.setDevicePixelRatio(dpr)
-            image.fill(Qt.transparent)
-            painter = QPainter(image)
-            self.draw_overlays(painter, mini)
-            painter.end()
-            self._overlay, self._overlay_key = image, key
-        return self._overlay
-
-    def render_soon(self):
-        """すぐ描き直す。update() は Windows では 5 ms ほど待ってから描くため、144Hz では
-        書き換え 1 回分 (6.9 ms) に間に合わない。描画の要求を直接イベントとして送る。"""
-        QCoreApplication.postEvent(self, QEvent(QEvent.UpdateRequest))
-
-
+    # ---------- 入力 ----------
     def keyPressEvent(self, e):
         if self.key_handler:
             self.key_handler(e)

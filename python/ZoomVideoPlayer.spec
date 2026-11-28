@@ -1,9 +1,10 @@
 # PyInstaller 設定。ビルドは build.bat (Windows) / build_mac.sh (macOS) から行う。
-# 使わない Qt 部品 (QML / Quick / PDF / ソフトウェア OpenGL / 翻訳 / 画像プラグイン) を外して、
-# 配布サイズと起動時間を減らしている。Qt の OpenGL 部品は GPU 描画で使うので残す。
-# GPU の OpenGL が使えない PC では、アプリが自動で CPU 描画に切り替える。
+# 使わない Qt 部品 (PDF / ソフトウェア OpenGL / 翻訳 / 画像プラグイン) を外して、
+# 配布サイズと起動時間を減らしている。Qt Quick (と、それが使う QML) は GPU 描画で使うので残す。
+# GPU 描画 (Metal / Direct3D) が使えない PC では、アプリが自動で CPU 描画に切り替える。
 # macOS では ZoomVideoPlayer.app を作る (Finder の「このアプリケーションで開く」にも対応)。
 import os
+import re
 import sys
 
 MAC = sys.platform == "darwin"
@@ -11,12 +12,9 @@ MAC = sys.platform == "darwin"
 # 起動のたびに中身を一時フォルダへ展開するので、フォルダ形式より起動が数秒遅い。macOS は .app のまま
 ONEFILE = os.environ.get("ZVP_ONEFILE") == "1" and not MAC
 
-# 名前に含まれていたら外すファイル (パスは小文字・/ 区切りで比較する)。
-# Windows は Qt6Quick.dll など、macOS は QtQuick.framework など
+# 名前に含まれていたら外すファイル (パスは小文字・/ 区切りで比較する)
 DROP = [
     "opengl32sw.dll",
-    "qt6quick", "qt6qml", "qt6pdf", "qt6network", "qt6virtualkeyboard",
-    "qtquick", "qtqml", "qtpdf", "qtnetwork", "qtvirtualkeyboard",
     "/translations/",
     "/plugins/imageformats/",
     "/plugins/iconengines/",
@@ -24,15 +22,26 @@ DROP = [
     "/plugins/networkinformation/",
     "/plugins/tls/",
     "/plugins/platforminputcontexts/",
+    "/plugins/qmltooling/",
     "/platforms/qdirect2d", "/platforms/qminimal", "/platforms/qoffscreen",
     "/platforms/libqminimal", "/platforms/libqoffscreen",
+    "/qt/qml/", "/qml/",            # QML の部品 (このアプリは QML を読まない)
     "libcrypto", "libssl",
 ]
+# 入れる Qt のライブラリ。PySide6 の Qt Quick のフックは QML の部品 (Quick 3D・Controls など) まで
+# 集めて 300MB を超えるので、使う部品とそれが使うものだけにする。QtQuick は QtQml を、QtQml は
+# QtNetwork を使う。Windows は Qt6Quick.dll、macOS は QtQuick.framework の名前で比べる
+QT_KEEP = {"core", "gui", "widgets", "svg", "quick", "qml", "qmlmeta", "qmlmodels", "qmlworkerscript",
+           "network", "opengl", "dbus"}
+QT_LIB = re.compile(r"(?:^|[/|])qt6?([a-z0-9]+)(?:\.framework|\.dll|\.abi3\.so|\.pyd|d?\.dll)")
 
 
 def keep(entry):
     name = (entry[0] + "|" + entry[1]).replace("\\", "/").lower()
-    return not any(d in name for d in DROP)
+    if any(d in name for d in DROP):
+        return False
+    m = QT_LIB.search(name)
+    return m is None or m.group(1) in QT_KEEP
 
 
 # SDI 出力用のライブラリ (build_sdi_mac.sh / build_sdi.bat で作ったもの) があれば一緒に入れる
@@ -47,12 +56,11 @@ a = Analysis(
     ["zoom_player.py"],
     pathex=["."],
     binaries=SDI_BINARIES,
-    # MARY のロゴ (画面に描く)。アイコンのファイルは下の EXE / BUNDLE で使う
-    datas=[(os.path.join("assets", "mary.svg"), "assets")],
-    excludes=["tkinter", "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick"],
-    # GPU 描画 (PyOpenGL) は関数内で読み込むので明示する
-    hiddenimports=["OpenGL.GL", "OpenGL.GL.shaders", "OpenGL.arrays.numpymodule",
-                   "OpenGL.platform.darwin" if MAC else "OpenGL.platform.win32"],
+    # MARY のロゴ (画面に描く) と、GPU 描画のシェーダー (tools/build_shaders.py で作った .qsb)。
+    # アイコンのファイルは下の EXE / BUNDLE で使う
+    datas=[(os.path.join("assets", "mary.svg"), "assets"),
+           (os.path.join("assets", "shaders", "*.qsb"), os.path.join("assets", "shaders"))],
+    excludes=["tkinter"],      # PySide6.QtQuick は Python 側でも QtNetwork・QtQml を読み込むので外さない
     noarchive=False,
 )
 a.binaries = [b for b in a.binaries if keep(b)]

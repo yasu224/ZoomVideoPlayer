@@ -179,7 +179,7 @@ class SharedClock:
 #       変換・拡大縮小する。10bit や 4:2:2 (XAVC などの業務用カメラ) も CPU で変換しない
 #   色差を交互に並べた形式 (SEMI にあるもの): ハードウェアデコードの結果。Y のプレーンと、Cb Cr を
 #       交互に並べた 1 枚のプレーン。10bit は 16bit の上位に詰めてある。これも変換せずに GPU へ渡す
-#   "bgra": CPU で RGB に変換して Qt に描かせる (OpenGL が使えない PC 向け)
+#   "bgra": CPU で RGB に変換して Qt に描かせる (GPU 描画が使えない PC 向け)
 # 名前: (色差の横の縮み, 縦の縮み, 1 画素のバイト数, ビット数)。縮みは 2 のべき (1 なら半分)
 PLANAR = {
     "yuv420p": (1, 1, 1, 8), "yuvj420p": (1, 1, 1, 8),
@@ -218,14 +218,39 @@ def texture_scale(fmt):
     return 65535 / (top << (16 - bits) if fmt in SEMI else top)
 
 
+def _decode_rate(src, fmt, frames, check_format=False):
+    """src を先頭から frames コマ、再生と同じように共有メモリへ写すところまで行い、1 秒あたりのコマ数を返す。
+
+    check_format なら、デコード結果が fmt でなければ None (ハードウェアが別の形式を返すとき)。
+    """
+    import numpy as np
+
+    w, h = even_size(fmt, src.width, src.height)
+    dst = np.empty(frame_size(fmt, w, h), np.uint8)
+    times = []
+    for _ in range(frames):
+        frame = src.next()
+        if frame is None:                # 短い動画: 測れるだけ測る
+            break
+        if check_format and frame.format.name != fmt:
+            return None
+        write_frame(dst, frame, fmt, w, h)
+        times.append(time.perf_counter())
+    if not times:
+        return None
+    # 最初の数コマはデコーダーの準備を含むので除く。測れるほどコマが無ければ間に合うとみなす
+    skip = 4
+    if len(times) < skip + 3:
+        return float("inf")
+    return (len(times) - 1 - skip) / (times[-1] - times[skip])
+
+
 def probe_hw(path, source_fmt, frames=16):
     """path をハードウェアでデコードできるか確かめる。(受け取る形式, 再生で出せる fps) か None。
 
     ハードウェアのデコーダーは 1 コマずつ順に解くので、4K 10bit などでは 60fps 前後が限界になる。
     再生と同じように共有メモリへ写すところまで含めて測り、呼んだ側が再生に要る fps と比べて決める。
     """
-    import numpy as np
-
     want = HW_FORMATS.get(source_fmt)
     if want is None or hw_device() is None:
         return None
@@ -234,24 +259,25 @@ def probe_hw(path, source_fmt, frames=16):
     except Exception:
         return None
     try:
-        w, h = even_size(want, src.width, src.height)
-        dst = np.empty(frame_size(want, w, h), np.uint8)
-        times = []
-        for _ in range(frames):
-            frame = src.next()
-            if frame is None:                # 短い動画: 測れるだけ測る
-                break
-            if frame.format.name != want:
-                return None
-            write_frame(dst, frame, want, w, h)
-            times.append(time.perf_counter())
-        if not times:
-            return None
-        # 最初の数コマはデコーダーの準備を含むので除く。測れるほどコマが無ければ間に合うとみなす
-        skip = 4
-        if len(times) < skip + 3:
-            return want, float("inf")
-        return want, (len(times) - 1 - skip) / (times[-1] - times[skip])
+        rate = _decode_rate(src, want, frames, check_format=True)
+        return None if rate is None else (want, rate)
+    except Exception:
+        return None
+    finally:
+        src.close()
+
+
+def probe_sw(path, fmt, frames=16):
+    """path をソフトでデコードして fmt で受け取るときの、再生で出せる fps (測れなければ None)。
+
+    ハードウェアに余裕が少ないとき (probe_hw)、どちらが速いか比べるのに使う。
+    """
+    try:
+        src = VideoSource(path)
+    except Exception:
+        return None
+    try:
+        return _decode_rate(src, fmt, frames)
     except Exception:
         return None
     finally:

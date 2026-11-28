@@ -74,7 +74,7 @@ def main():
     results = []
     print(f"画面: {screen.name()}  {screen.refreshRate():.0f} Hz  描画: {w.view.renderer}")
     if not isinstance(w.view, player_gui.GpuWindow):
-        print("GPU 描画になっていません。OpenGL が使えない可能性があります。")
+        print("GPU 描画になっていません。Metal / Direct3D が使えない可能性があります。")
         return 1
 
     # 1. 色 (8bit 4:2:0 と、業務用カメラと同じ 10bit 4:2:2)。一時停止中 (ソフトでデコード) と、
@@ -100,8 +100,8 @@ def main():
         return pic.fmt, worst
 
     use_hw = hw_device() is not None
-    margin = player_gui.HW_FPS_MARGIN
-    player_gui.HW_FPS_MARGIN = 0.0                  # 確かめるために、速さによらずハードウェアを使う
+    margin, headroom = player_gui.HW_FPS_MARGIN, player_gui.HW_HEADROOM
+    player_gui.HW_FPS_MARGIN = player_gui.HW_HEADROOM = 0.0   # 確かめるために、速さによらずハードウェアを使う
     for pix_fmt in ("yuv420p", "yuv422p10le"):
         path, _ = make_bars(pix_fmt=pix_fmt)
         w.load(path)
@@ -152,7 +152,7 @@ def main():
             if got != w.frame_index():
                 wrong.append((w.frame_index(), got))
         results.append(("HW デコードで再生して止めたコマ (3 回)", f"ずれ {len(wrong)} 回", w.hw_decode and not wrong))
-    player_gui.HW_FPS_MARGIN = margin
+    player_gui.HW_FPS_MARGIN, player_gui.HW_HEADROOM = margin, headroom
 
     # 3. 速さ (120fps と、144Hz の画面と同じ 144fps と、画面の Hz を超える 240fps)
     hz = screen.refreshRate()
