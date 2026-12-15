@@ -340,79 +340,132 @@ class CameraInput:
 
 
 # ---------- 録画 ----------
-# 録画の入れ物: (拡張子, 保存の画面に出す名前)。拡張子で入れ物が決まる (FFmpeg が拡張子から選ぶ)。
+# 録画の種類: (拡張子, 保存の画面に出す名前, 書き出し方式の種類)。拡張子で入れ物が決まる (FFmpeg が拡張子から選ぶ)。
+# 書き出し方式の種類は "auto" (入力に合わせて HEVC / H.264) か "prores" (Apple ProRes 422 HQ。編集用の
+# 10bit 4:2:2。EDIUS などの編集ソフトで扱いやすい)。ProRes は QuickTime (.mov) に入れる。
 # 先頭がその OS の標準 (Windows は MP4、macOS は QuickTime)
-RECORD_FORMATS = ([(".mov", "QuickTime"), (".mp4", "MP4"), (".mkv", "Matroska")] if IS_MAC else
-                  [(".mp4", "MP4"), (".mov", "QuickTime"), (".mkv", "Matroska")])
+RECORD_FORMATS = ([(".mov", "QuickTime", "auto"), (".mp4", "MP4", "auto"), (".mkv", "Matroska", "auto")] if IS_MAC
+                  else [(".mp4", "MP4", "auto"), (".mov", "QuickTime", "auto"), (".mkv", "Matroska", "auto")]) + \
+                 [(".mov", "ProRes 422 HQ", "prores")]
 
 
 def record_filters():
     """保存の画面の種類の一覧 (「MP4 (*.mp4)」など)。RECORD_FORMATS と同じ順。"""
-    return [f"{name} (*{ext})" for ext, name in RECORD_FORMATS]
+    return [f"{name} (*{ext})" for ext, name, _ in RECORD_FORMATS]
+
+
+def record_choice(chosen_filter):
+    """保存の画面で選んだ種類の (拡張子, 書き出し方式の種類)。知らない種類ならその OS の標準。"""
+    filters = record_filters()
+    ext, _, kind = RECORD_FORMATS[filters.index(chosen_filter) if chosen_filter in filters else 0]
+    return ext, kind
 
 
 def record_path(path, chosen_filter):
-    """保存の画面で選んだ名前に、録画できる拡張子が付いていなければ、選んだ種類の拡張子を付ける。"""
-    if os.path.splitext(path)[1].lower() in [ext for ext, _ in RECORD_FORMATS]:
-        return path
-    filters = record_filters()
-    ext = RECORD_FORMATS[filters.index(chosen_filter)][0] if chosen_filter in filters else RECORD_FORMATS[0][0]
-    return path + ext
+    """保存の画面で選んだ名前に、録画できる拡張子が付いていなければ、選んだ種類の拡張子を付ける。
+    ProRes を選んだときは、QuickTime (.mov) 以外の拡張子なら .mov を付ける (MP4 には ProRes を入れられない)。"""
+    ext, kind = record_choice(chosen_filter)
+    allowed = [ext] if kind == "prores" else [e for e, _, _ in RECORD_FORMATS]
+    return path if os.path.splitext(path)[1].lower() in allowed else path + ext
 
-# (入力の形式, 書き出し方式, 書き出し方式に渡す形式) の候補。上から使えるものを使う
+
+# 書き出し方式の候補: (書き出し方式, 書き出し方式に渡す形式, 設定)。上から、使えて開けるものを使う。
+# 渡す形式が None なら、入力の形式 (SDI の p210le / カメラの nv12) のまま渡す (CPU で変換しない)。
+# "auto" は入力の形式ごと。10bit 4:2:2 の SDI 入力は HEVC の 10bit 4:2:2 (Apple シリコンではハードウェア) で残す
 ENCODERS = {
-    "p210le": [("hevc_videotoolbox", "p210le"), ("libx265", "yuv422p10le"), ("libx264", "yuv422p10le")],
-    "nv12": [("hevc_videotoolbox", "nv12"), ("h264_videotoolbox", "nv12"), ("libx264", "nv12")],
+    "p210le": [("hevc_videotoolbox", "p210le", {"profile": "main42210"}),
+               ("libx265", "yuv422p10le", {"preset": "ultrafast"}), ("libx264", "yuv422p10le", {"preset": "ultrafast"})],
+    "nv12": [("hevc_videotoolbox", "nv12", {}), ("h264_videotoolbox", "nv12", {}),
+             ("libx264", "nv12", {"preset": "ultrafast"})],
 }
+# ProRes 422 HQ は入力によらず 10bit 4:2:2 で書く (カメラの 8bit 4:2:0 も 4:2:2 に広げる)。
+# macOS は VideoToolbox (ProRes のハードウェアがある Apple シリコン (M1 Pro / Max 以降) ではハードウェア、
+# 無い Mac (M1 など) では allow_sw で Apple のソフトの書き出し)。入力の形式のまま渡し、4:2:2 に広げるのも
+# VideoToolbox に任せる (M1 のソフトで 1080p 250〜350 コマ/秒、4K 80〜115 コマ/秒。CPU で p210le に
+# 変換してから渡すより 4 割ほど速く、変換の 1 コマ 2〜5 ms も要らない)。
+# 開けない Mac と Windows は FFmpeg の prores_ks (ソフト。M1 で 1080p 34 コマ/秒、4K 11 コマ/秒なので、
+# 速い PC でないと 60fps の入力ではコマを捨てる。捨てたコマ数は録画を止めたときに知らせる)
+PRORES_ENCODERS = [("prores_videotoolbox", None, {"profile": "hq", "allow_sw": "1"}),
+                   ("prores_ks", "yuv422p10le", {"profile": "hq", "vendor": "apl0"})]
 
 
-def pick_encoder(fmt):
+def encoder_candidates(fmt, kind="auto"):
+    """この PC で使える書き出し方式の候補 (上から試す)。"""
     import av
-    for name, pix in ENCODERS.get(fmt, ENCODERS["nv12"]):
-        if name in av.codecs_available:
-            return name, pix
-    return None
+    table = PRORES_ENCODERS if kind == "prores" else ENCODERS.get(fmt, ENCODERS["nv12"])
+    return [c for c in table if c[0] in av.codecs_available]
+
+
+def pick_encoder(fmt, kind="auto"):
+    """使える書き出し方式の最初の候補 (書き出し方式, 渡す形式, 設定)。無ければ None。"""
+    candidates = encoder_candidates(fmt, kind)
+    return candidates[0] if candidates else None
 
 
 class Recorder:
     """入力のコマを動画に書き出す (入れ物は path の拡張子: .mp4 / .mov / .mkv)。
     書き出しは裏のスレッドで行い、追いつかないコマは捨てて数える。
 
-    10bit 4:2:2 の SDI 入力は HEVC の 10bit 4:2:2 (Apple シリコンではハードウェアで書き出す) のまま残す。
+    kind="auto": 10bit 4:2:2 の SDI 入力は HEVC の 10bit 4:2:2 (Apple シリコンではハードウェアで書き出す)、
+    カメラは HEVC / H.264 で残す。kind="prores": Apple ProRes 422 HQ (10bit 4:2:2) で残す。
+    書き出し方式は候補を上から開いてみて、開けたものを使う (ProRes のハードウェアが無い Mac など)。
     音声は録らない。
     """
 
-    QUEUE_SECONDS = 2.0
+    QUEUE_SECONDS = 2.0               # 書き出しが一時的に遅れても捨てずに待つ長さ
+    QUEUE_BYTES = 1024 * 1024 * 1024  # ただし待つコマの写しはこの量まで (4K の 10bit 4:2:2 は 1 コマ 33MB
+                                      # あり、2 秒分だと 4GB になる。遅いソフトの書き出しではずっと満杯になる)
 
-    def __init__(self, path, fmt, width, height, rate):
-        import av
-        choice = pick_encoder(fmt)
-        if choice is None:
+    def __init__(self, path, fmt, width, height, rate, kind="auto"):
+        candidates = encoder_candidates(fmt, kind)
+        if not candidates:
             raise RuntimeError("使える書き出し方式がありません")
-        self.codec, self.pix = choice
         self.path, self.fmt, self.width, self.height, self.rate = path, fmt, width, height, rate
-        self.container = av.open(path, "w")
-        stream = self.container.add_stream(self.codec, rate=rate)
-        stream.width, stream.height, stream.pix_fmt = width, height, self.pix
-        stream.time_base = 1 / rate
-        # 1080p 60fps で 60 Mbps ほど (画素数と fps に比べる)。ソフトの書き出しは速さを優先する
-        stream.bit_rate = int(60_000_000 * width * height * float(rate) / (1920 * 1080 * 60))
-        if self.codec.startswith(("hevc", "libx265")) and os.path.splitext(path)[1].lower() in (".mp4", ".mov"):
-            stream.codec_tag = "hvc1"            # Apple の再生ソフト (QuickTime など) は hev1 の HEVC を開けない
-        if self.codec == "hevc_videotoolbox" and self.pix == "p210le":
-            stream.options = {"profile": "main42210"}
-        elif self.codec.startswith("lib"):
-            stream.options = {"preset": "ultrafast"}
-        self.stream = stream
+        errors = []
+        for codec, pix, options in candidates:
+            try:
+                self._open(codec, pix or fmt, options)
+                break
+            except Exception as e:
+                errors.append(f"{codec}: {e}")
+        else:
+            raise RuntimeError("書き出し方式を開けません\n" + "\n".join(errors))
         self.written = 0
         self.dropped = 0
         self.error = None
         self.started_at = time.perf_counter()
         # 写しに使うバッファの使い回し (4K 10bit では 1 コマ 16MB あり、毎コマ確保すると遅いため)
         self._free = collections.deque()
-        self._queue = queue.Queue(maxsize=max(4, int(float(rate) * self.QUEUE_SECONDS)))
+        frames = min(float(rate) * self.QUEUE_SECONDS, self.QUEUE_BYTES / frame_size(fmt, width, height)[0])
+        self._queue = queue.Queue(maxsize=max(4, int(frames)))
         self._thread = threading.Thread(target=self._run, name="recorder", daemon=True)
         self._thread.start()
+
+    def _open(self, codec, pix, options):
+        """書き出し方式 codec で、path に書き出す準備をする。開けなければ例外 (作りかけのファイルは消す)。"""
+        import av
+        container = av.open(self.path, "w")
+        try:
+            stream = container.add_stream(codec, rate=self.rate)
+            stream.width, stream.height, stream.pix_fmt = self.width, self.height, pix
+            stream.time_base = 1 / self.rate
+            if not codec.startswith("prores"):
+                # 1080p 60fps で 60 Mbps ほど (画素数と fps に比べる)。ProRes は画質の段階 (HQ) で量が決まる
+                stream.bit_rate = int(60_000_000 * self.width * self.height * float(self.rate) / (1920 * 1080 * 60))
+            if codec.startswith(("hevc", "libx265")) and os.path.splitext(self.path)[1].lower() in (".mp4", ".mov"):
+                stream.codec_tag = "hvc1"            # Apple の再生ソフト (QuickTime など) は hev1 の HEVC を開けない
+            if codec == "prores_ks":
+                stream.thread_type, stream.thread_count = "SLICE", 0     # コアの数だけ並べて書く
+            stream.options = dict(options)
+            stream.codec_context.open()              # ここで開けるか確かめる (VideoToolbox の ProRes など)
+        except Exception:
+            container.close()
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            raise
+        self.container, self.stream, self.codec, self.pix = container, stream, codec, pix
 
     def push(self, picture):
         """表示した入力のコマを渡す (写しを取って、すぐ戻る)。"""

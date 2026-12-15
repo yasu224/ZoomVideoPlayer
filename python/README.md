@@ -98,6 +98,13 @@ DeckLink / UltraStudio（UltraStudio Mini Replay 12G などの再生用の機器
   フォルダを覚える。音声は録らない）。10bit 4:2:2 の SDI 入力は HEVC の 10bit 4:2:2、
   カメラは HEVC（使えなければ H.264）。Apple シリコンではハードウェアで書き出す（M1 で 1080p は 100fps 以上、
   4K は 40fps 程度なので、4K 59.94 は書き出しが追いつかずコマを落とす。落としたコマ数は右上に出る）
+- 「ファイルの種類」で「ProRes 422 HQ (*.mov)」を選ぶと、Apple ProRes 422 HQ（10bit 4:2:2、編集用の中間コーデック。
+  EDIUS・Premiere・DaVinci Resolve・Final Cut Pro で扱える）で録画する。SDI 入力の 10bit はそのまま、カメラの
+  8bit 4:2:0 は 4:2:2 に広げて書く。macOS は VideoToolbox で書き出す（ProRes のハードウェアがある M1 Pro / Max
+  以降はハードウェア、無い M1 などは Apple のソフト。M1 でも 1080p / 4K の 59.94fps を落とさず書けた）。
+  Windows は FFmpeg のソフト（prores_ks）なので遅く（M1 で 1080p 34fps、4K 11fps）、速い PC でないと 60fps の
+  入力ではコマを落とす。量は 1080p で約 300 Mbps、4K で約 600 Mbps。
+  （Grass Valley の HQX は FFmpeg で書き出せないので、録画では選べない）
 - 右上に、入力の形式・信号の有無・受け取りと表示の fps・録画の時間と落としたコマ数が出る
 
 ## 配布用ビルド
@@ -256,8 +263,12 @@ DeckLink / UltraStudio（UltraStudio Mini Replay 12G などの再生用の機器
 - GPU 描画のテクスチャへの転送では、共有メモリのコマをコピーせずに QImage で包んで Qt に渡します
   (PySide6 は bytes で渡すとそのたびにコピーするため)。Qt がその書き換えの中で GPU へ送る用のメモリへ写すので、
   4K 10bit 4:2:2 で 1 コマ 4 ms ほど GUI のスレッドを使いますが、60 コマ/秒出ます。
-- GPU 描画では、デコード結果の形式をそのまま受け渡します。8bit / 10bit / 12bit、4:2:0 / 4:2:2 / 4:4:4 の
+- GPU 描画では、デコード結果の形式をそのまま受け渡します。8bit / 10bit / 12bit / 16bit、4:2:0 / 4:2:2 / 4:4:4 の
   YUV に対応し、10bit 4:2:2 (XAVC などの業務用カメラの MXF) も CPU で変換しません
   (以前は 8bit 4:2:0 への変換に 1 コマ 2〜4 ms、4K 10bit では 57 ms かかっていました)。
+  Grass Valley (Canopus) HQX は 16bit の 4:2:2 / 4:4:4 で、HQ / HQA は 8bit 4:2:2 でデコードされ、そのまま扱います。
+  アルファ付き (HQX / HQA のアルファ付き、ProRes 4444 など) はアルファを捨て、Y・U・V はそのまま渡します
+  (以前は 8bit 4:2:0 に変換していて、10bit 以上の階調が落ちていました)。
   それ以外の形式 (NV12 や RGB など) は yuv420p に変換してから渡します。
+  HQX は FFmpeg で書き出せないので、テストでは同じ形式を FFV1 で作って確かめています。
 - ボタンに絵文字 (🔁 ⏸ ⛶ など) を使うと Windows が絵文字フォントを読み込み、起動が 2〜3 秒遅くなるので使っていません。

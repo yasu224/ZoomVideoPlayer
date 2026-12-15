@@ -85,6 +85,34 @@ class FrameLayoutTest(unittest.TestCase):
         self.assertGreater(int(y.max()), 255)            # 10bit の値のまま
         src.close()
 
+    def check_passes_through(self, source_fmt, fmt, shift):
+        """source_fmt の動画は fmt で受け渡し、Y・U・V の値は変換しない (アルファ付きはアルファを捨てる)。"""
+        src = VideoSource(make_video(Fraction(60), 60, pix_fmt=source_fmt, codec="ffv1"))
+        self.assertEqual(src.pix_fmt, source_fmt)
+        self.assertEqual(gpu_format(src.pix_fmt), fmt)
+        frame = src.frame_at(23 / 60, 60)
+        w, h = even_size(fmt, src.width, src.height)
+        dst = np.empty(frame_size(fmt, w, h), np.uint8)
+        write_frame(dst, frame, fmt, w, h)
+        for got, plane, (cols, rows) in zip(plane_views(dst, fmt, w, h), frame.planes, plane_sizes(fmt, w, h)):
+            dtype = got.dtype
+            ref = np.frombuffer(plane, dtype, count=plane.line_size // dtype.itemsize * rows).reshape(rows, -1)
+            np.testing.assert_array_equal(got, ref[:, :cols])
+        self.assertEqual(read_index_y(plane_views(dst, fmt, w, h)[0] >> shift), 23)
+        src.close()
+
+    def test_16bit_hqx_formats_pass_through(self):
+        """HQX のデコード結果と同じ 16bit 4:2:2 / 4:4:4 は、8bit 4:2:0 に落とさずそのまま受け渡す。"""
+        self.check_passes_through("yuv422p16le", "yuv422p16le", 8)
+        self.check_passes_through("yuv444p16le", "yuv444p16le", 8)
+
+    def test_alpha_formats_drop_alpha(self):
+        """アルファ付き (HQX / HQA のアルファ付き、ProRes 4444 など) は、アルファを捨てた形式で受け渡す。"""
+        self.check_passes_through("yuva422p16le", "yuv422p16le", 8)
+        self.check_passes_through("yuva444p16le", "yuv444p16le", 8)
+        self.check_passes_through("yuva444p10le", "yuv444p10le", 2)
+        self.check_passes_through("yuva422p", "yuv422p", 0)
+
     def test_unsupported_format_falls_back(self):
         self.assertEqual(gpu_format("nv12"), "yuv420p")
         self.assertEqual(gpu_format("rgb24"), "yuv420p")
@@ -200,8 +228,8 @@ class BackFillerTest(unittest.TestCase):
 class DecoderProcessTest(unittest.TestCase):
     """別プロセスのデコードから共有メモリ経由で正しいコマが順に届く。"""
 
-    def run_session(self, fmt, hw=False, crf=0):
-        path = make_video(Fraction(120), 300, crf=crf)
+    def run_session(self, fmt, hw=False, crf=0, source_fmt="yuv420p", codec="libx264"):
+        path = make_video(Fraction(120), 300, crf=crf, pix_fmt=source_fmt, codec=codec)
         src = VideoSource(path)
         w, h = even_size(fmt, src.width, src.height)
         src.close()
@@ -263,6 +291,10 @@ class DecoderProcessTest(unittest.TestCase):
 
     def test_bgra_session(self):
         self.run_session("bgra")
+
+    def test_16bit_alpha_session(self):
+        """HQX のアルファ付きと同じ 16bit 4:4:4 + アルファも、別プロセスのデコードから順に届く。"""
+        self.run_session("yuv444p16le", source_fmt="yuva444p16le", codec="ffv1")
 
     def test_hw_session(self):
         """ハードウェアデコード (NV12) でも、同じコマが順に届く。"""

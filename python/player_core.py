@@ -181,13 +181,20 @@ class SharedClock:
 #       交互に並べた 1 枚のプレーン。10bit は 16bit の上位に詰めてある。これも変換せずに GPU へ渡す
 #   "bgra": CPU で RGB に変換して Qt に描かせる (GPU 描画が使えない PC 向け)
 # 名前: (色差の横の縮み, 縦の縮み, 1 画素のバイト数, ビット数)。縮みは 2 のべき (1 なら半分)
+# 16bit は Grass Valley (Canopus) HQX のデコード結果 (4:2:2 / 4:4:4。中身は 16bit の範囲に広げてある)
 PLANAR = {
     "yuv420p": (1, 1, 1, 8), "yuvj420p": (1, 1, 1, 8),
     "yuv422p": (1, 0, 1, 8), "yuvj422p": (1, 0, 1, 8),
     "yuv444p": (0, 0, 1, 8), "yuvj444p": (0, 0, 1, 8),
     "yuv420p10le": (1, 1, 2, 10), "yuv422p10le": (1, 0, 2, 10), "yuv444p10le": (0, 0, 2, 10),
     "yuv420p12le": (1, 1, 2, 12), "yuv422p12le": (1, 0, 2, 12), "yuv444p12le": (0, 0, 2, 12),
+    "yuv420p16le": (1, 1, 2, 16), "yuv422p16le": (1, 0, 2, 16), "yuv444p16le": (0, 0, 2, 16),
 }
+# アルファ (透明度) 付きの形式 → アルファを捨てた形式 (yuva422p16le → yuv422p16le など)。HQX / HQA の
+# アルファ付きや ProRes 4444 など。このプレーヤーは映像を見るだけなので、アルファは使わない。
+# Y・U・V のプレーンはアルファ無しの形式と同じ並びで、アルファは 4 枚目なので、変換せずに先頭の 3 枚だけを写す
+# (write_frame)。PLANAR から作るので、PLANAR に足した形式はアルファ付きも自動で扱える
+WITH_ALPHA = {"yuva" + name[3:]: name for name in PLANAR if not name.startswith("yuvj")}
 
 
 SEMI = {"nv12": (1, 1, 1, 8), "p010le": (1, 1, 2, 10), "p210le": (1, 0, 2, 10)}
@@ -285,8 +292,11 @@ def probe_sw(path, fmt, frames=16):
 
 
 def gpu_format(source_fmt):
-    """GPU 描画で受け渡す形式。そのまま扱えない形式 (NV12 や RGB など) は yuv420p に変換する。"""
-    return source_fmt if source_fmt in PLANAR else "yuv420p"
+    """GPU 描画で受け渡す形式。アルファ付きはアルファを捨てた形式。そのまま扱えない形式 (NV12 や RGB など)
+    は yuv420p に変換する。"""
+    if source_fmt in PLANAR:
+        return source_fmt
+    return WITH_ALPHA.get(source_fmt, "yuv420p")
 
 
 def plane_sizes(fmt, width, height):
@@ -387,8 +397,11 @@ def write_frame(dst, frame, fmt, width, height):
     if fmt == "bgra":
         np.copyto(dst, frame.to_ndarray(format=fmt, width=width, height=height))
         return
-    if frame.format.name != fmt or frame.width < width or frame.height < height:
-        frame = frame.reformat(format=fmt, width=width, height=height)      # 遅い道 (形式が違うときだけ)
+    # 形式が違うときだけ変換する (遅い道)。アルファ付き (WITH_ALPHA) は変換せず、下の zip で先頭の
+    # Y・U・V の 3 枚だけを写す (アルファのプレーンは読まない)
+    name = frame.format.name
+    if (name != fmt and WITH_ALPHA.get(name) != fmt) or frame.width < width or frame.height < height:
+        frame = frame.reformat(format=fmt, width=width, height=height)
     bps = YUV_FORMATS[fmt][2]
     offset = 0
     # 各プレーンは行末に詰め物があるので、見える幅だけを詰めて写す

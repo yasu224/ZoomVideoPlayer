@@ -17,29 +17,47 @@ WHITE, BLACK = 235, 16   # 映像用の狭い範囲の Y 値
 _made = {}
 
 
-def make_video(fps=Fraction(120), frames=300, size=(320, 180), gop=60, crf=0, pix_fmt="yuv420p", name=None):
+def _add_stream(out, codec, fps, w, h, pix_fmt, gop=None, crf=0, x264_params=None):
+    """動画のストリームを足す。codec="ffv1" は可逆で、16bit (HQX のデコード結果と同じ) やアルファ付きも書ける。"""
+    stream = out.add_stream(codec, rate=fps)
+    stream.width, stream.height, stream.pix_fmt = w, h, pix_fmt
+    if gop:
+        stream.codec_context.gop_size = gop
+    if codec == "libx264":
+        options = {"crf": str(crf), "preset": "ultrafast"}
+        if gop:
+            options.update({"bframes": "2", "keyint": str(gop), "min-keyint": str(gop), "scenecut": "0"})
+        if x264_params:
+            options["x264-params"] = x264_params
+        stream.options = options
+    return stream
+
+
+def make_video(fps=Fraction(120), frames=300, size=(320, 180), gop=60, crf=0, pix_fmt="yuv420p", name=None,
+               codec="libx264"):
     """フレーム番号入りの H.264 動画を作り、そのパスを返す (同じ条件なら作り直さない)。
 
     crf=0 は可逆。大きい動画で速度を測るときは crf を上げてファイルを小さくする。
     可逆の H.264 (High 4:4:4 Predictive) は GPU のデコーダーでは解けないので、ハードウェアデコードを
     確かめるときも crf を上げる。
     pix_fmt="yuv422p10le" で業務用カメラ (XAVC) と同じ 10bit 4:2:2 にできる。
+    codec="ffv1" なら、HQX のデコード結果と同じ 16bit (yuv422p16le など) やアルファ付きの形式でも作れる
+    (HQX は FFmpeg で書けないため)。
     """
-    key = (fps, frames, size, gop, crf, pix_fmt)
+    key = (fps, frames, size, gop, crf, pix_fmt, codec)
     if key in _made:
         return _made[key]
     folder = os.path.join(tempfile.gettempdir(), "zvp-tests")
     os.makedirs(folder, exist_ok=True)
     suffix = "" if pix_fmt == "yuv420p" else "_" + pix_fmt
-    name = name or f"idx_{float(fps):.3f}_{frames}_{size[0]}x{size[1]}_g{gop}_crf{crf}{suffix}.mp4"
+    if codec != "libx264":
+        suffix += "_" + codec
+    ext = "mp4" if codec == "libx264" else "mkv"
+    name = name or f"idx_{float(fps):.3f}_{frames}_{size[0]}x{size[1]}_g{gop}_crf{crf}{suffix}.{ext}"
     path = os.path.join(folder, name)
     w, h = size
     with av.open(path, "w") as out:
-        stream = out.add_stream("libx264", rate=fps)
-        stream.width, stream.height, stream.pix_fmt = w, h, pix_fmt
-        stream.codec_context.gop_size = gop
-        stream.options = {"crf": str(crf), "preset": "ultrafast", "bframes": "2", "keyint": str(gop),
-                          "min-keyint": str(gop), "scenecut": "0"}
+        stream = _add_stream(out, codec, fps, w, h, pix_fmt, gop=gop, crf=crf)
         for n in range(frames):
             y = np.full((h, w), 100, np.uint8)
             y[h // 2:, :] = (n * 7) % 200 + 20          # 下半分はコマごとに明るさを変える
@@ -82,7 +100,7 @@ def read_index_frame(av_frame):
     return read_index_y(av_frame.to_ndarray(format="gray"))
 
 
-def make_bars(size=(1920, 1080), fps=Fraction(30), frames=10, pix_fmt="yuv420p", crf=0):
+def make_bars(size=(1920, 1080), fps=Fraction(30), frames=10, pix_fmt="yuv420p", crf=0, codec="libx264"):
     """色の確認用: 8 本の縦帯 (Y, U, V の値が分かっている) の BT.709 動画。帯の YUV 値 (8bit) も返す。
 
     crf=0 は可逆 (High 4:4:4 Predictive)。GPU のデコーダーは可逆の H.264 を解けないので、
@@ -91,7 +109,10 @@ def make_bars(size=(1920, 1080), fps=Fraction(30), frames=10, pix_fmt="yuv420p",
     folder = os.path.join(tempfile.gettempdir(), "zvp-tests")
     os.makedirs(folder, exist_ok=True)
     suffix = f"_crf{crf}" if crf else ""
-    path = os.path.join(folder, f"bars_{size[0]}x{size[1]}_{pix_fmt}{suffix}.mp4")
+    if codec != "libx264":
+        suffix += "_" + codec
+    ext = "mp4" if codec == "libx264" else "mkv"
+    path = os.path.join(folder, f"bars_{size[0]}x{size[1]}_{pix_fmt}{suffix}.{ext}")
     bars = [(180, 128, 128), (145, 54, 34), (170, 166, 16), (82, 90, 240),
             (105, 212, 234), (63, 102, 42), (41, 240, 110), (100, 128, 128)]
     w, h = size
@@ -103,10 +124,11 @@ def make_bars(size=(1920, 1080), fps=Fraction(30), frames=10, pix_fmt="yuv420p",
         y[:, x0:x1], u[:, x0 // 2:x1 // 2], v[:, x0 // 2:x1 // 2] = yy, uu, vv
     data = np.concatenate([y, u.reshape(-1, w), v.reshape(-1, w)])
     with av.open(path, "w") as out:
-        stream = out.add_stream("libx264", rate=fps)
-        stream.width, stream.height, stream.pix_fmt = w, h, pix_fmt
-        stream.options = {"crf": str(crf), "preset": "ultrafast",
-                          "x264-params": "colorprim=bt709:transfer=bt709:colormatrix=bt709"}
+        stream = _add_stream(out, codec, fps, w, h, pix_fmt, crf=crf,
+                             x264_params="colorprim=bt709:transfer=bt709:colormatrix=bt709")
+        if codec != "libx264":           # x264 のオプションの代わりに、ストリームの色の情報を BT.709 にする
+            cc = stream.codec_context
+            cc.colorspace, cc.color_primaries, cc.color_trc, cc.color_range = 1, 1, 1, 1
         for n in range(frames):
             frame = av.VideoFrame.from_ndarray(data, format="yuv420p")
             if pix_fmt != "yuv420p":

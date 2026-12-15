@@ -3,6 +3,7 @@ import os
 import tempfile
 import sys
 import unittest
+from unittest import mock
 from fractions import Fraction
 
 import av
@@ -477,7 +478,9 @@ class RecorderTest(unittest.TestCase):
             if player_live.pick_encoder(fmt) is None:
                 continue
             data = np.zeros(frame_size(fmt, w, h), np.uint8)
-            for ext, _ in player_live.RECORD_FORMATS:
+            for ext, _, kind in player_live.RECORD_FORMATS:
+                if kind != "auto":
+                    continue
                 with self.subTest(fmt=fmt, ext=ext):
                     path = os.path.join(tempfile.mkdtemp(), "rec" + ext)
                     rec = player_live.Recorder(path, fmt, w, h, Fraction(30))
@@ -494,10 +497,65 @@ class RecorderTest(unittest.TestCase):
     def test_record_path(self):
         """保存の画面で拡張子を付けなかったときは、選んだ種類の拡張子を付ける。"""
         filters = player_live.record_filters()
-        mkv = filters[[ext for ext, _ in player_live.RECORD_FORMATS].index(".mkv")]
+        mkv = filters[[ext for ext, _, _ in player_live.RECORD_FORMATS].index(".mkv")]
         self.assertEqual(player_live.record_path("C:/v/a", mkv), "C:/v/a.mkv")
         self.assertEqual(player_live.record_path("C:/v/a.MOV", mkv), "C:/v/a.MOV")
         self.assertEqual(player_live.record_path("C:/v/a", "?"), "C:/v/a" + player_live.RECORD_FORMATS[0][0])
+        self.assertEqual(player_live.record_choice(mkv), (".mkv", "auto"))
+
+    def test_record_path_prores(self):
+        """ProRes 422 HQ を選んだら、書き出し方式は ProRes で、MP4 などの名前でも QuickTime (.mov) にする。"""
+        prores = "ProRes 422 HQ (*.mov)"
+        self.assertIn(prores, player_live.record_filters())
+        self.assertEqual(player_live.record_choice(prores), (".mov", "prores"))
+        self.assertEqual(player_live.record_path("C:/v/a", prores), "C:/v/a.mov")
+        self.assertEqual(player_live.record_path("C:/v/a.MOV", prores), "C:/v/a.MOV")
+        self.assertEqual(player_live.record_path("C:/v/a.mp4", prores), "C:/v/a.mp4.mov")
+
+    def check_prores(self, fmt, data, expect=None):
+        """fmt の入力を ProRes 422 HQ で書き出し、HQ (apch) の 10bit 4:2:2 で全コマ読み直せるか確かめる。"""
+        w, h, n = 320, 180, 12
+        path = os.path.join(tempfile.mkdtemp(), "rec.mov")
+        rec = player_live.Recorder(path, fmt, w, h, Fraction(60000, 1001), kind="prores")
+        self.assertTrue(rec.codec.startswith("prores"))
+        for i in range(n):
+            rec.push(Picture(i / 60, fmt, w, h, data))
+        rec.stop()
+        self.assertIsNone(rec.error)
+        self.assertEqual((rec.written, rec.dropped), (n, 0))
+        with av.open(path) as c:
+            s = c.streams.video[0]
+            frames = list(c.decode(s))
+            self.assertEqual(len(frames), n)
+            self.assertEqual((s.codec_context.name, s.codec_tag, s.codec_context.profile), ("prores", "apch", "HQ"))
+            self.assertEqual(s.codec_context.pix_fmt, "yuv422p10le")
+            if expect:
+                got = np.empty(frame_size("yuv422p10le", w, h), np.uint8)
+                write_frame(got, frames[-1], "yuv422p10le", w, h)
+                for plane, value in zip(yuv_planes(got, "yuv422p10le", w, h), expect):
+                    self.assertLess(abs(int(np.median(plane)) - value), 4)
+        return rec
+
+    def test_records_prores_422hq(self):
+        """SDI 入力 (10bit 4:2:2) とカメラ (8bit 4:2:0) を ProRes 422 HQ で書き出せる。10bit の値は保たれる。"""
+        if player_live.pick_encoder("p210le", "prores") is None:
+            self.skipTest("ProRes の書き出し方式がない")
+        w, h = 320, 180
+        data = np.zeros(frame_size("p210le", w, h), np.uint8)
+        y, uv = plane_views(data, "p210le", w, h)
+        y[:] = 500 << 6
+        uv[:, 0::2], uv[:, 1::2] = 300 << 6, 700 << 6
+        self.check_prores("p210le", data, expect=(500, 300, 700))
+        self.check_prores("nv12", np.full(frame_size("nv12", w, h), 128, np.uint8))
+
+    def test_prores_falls_back_to_next_encoder(self):
+        """最初の書き出し方式が開けなければ (ProRes のハードウェアが無い Mac など)、次の候補を使う。"""
+        if "prores_ks" not in av.codecs_available:
+            self.skipTest("prores_ks がない")
+        broken = [("prores_ks", "rgb24", {}), ("prores_ks", "yuv422p10le", {"profile": "hq", "vendor": "apl0"})]
+        with mock.patch.object(player_live, "PRORES_ENCODERS", broken):
+            rec = self.check_prores("p210le", np.zeros(frame_size("p210le", 320, 180), np.uint8))
+        self.assertEqual(rec.pix, "yuv422p10le")
 
     def test_drops_other_sizes(self):
         """入力の形式が途中で変わったコマは、録画に入れずに数える。"""

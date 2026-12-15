@@ -132,7 +132,8 @@ def main():
     # 1. 詰め方
     cases = [("yuv422p10le", 1920, 1080, True), ("yuv422p10le", 1920, 1080, False),
              ("yuv420p", 1920, 1080, True), ("yuv420p", 1280, 720, True), ("yuv420p", 1280, 720, False),
-             ("p210le", 1920, 1080, True), ("nv12", 1920, 1080, True), ("nv12", 1280, 720, False)]
+             ("p210le", 1920, 1080, True), ("nv12", 1920, 1080, True), ("nv12", 1280, 720, False),
+             ("yuv422p16le", 1920, 1080, True), ("yuv444p16le", 1280, 720, False)]   # HQX と同じ 16bit
     for n, (fmt, pw, ph, ten_bit) in enumerate(cases):
         pic = random_picture(fmt, pw, ph, n + 1)
         view.set_color(True, False)

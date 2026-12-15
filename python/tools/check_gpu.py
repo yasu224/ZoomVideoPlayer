@@ -1,7 +1,7 @@
 """本物の画面で GPU 描画を確かめる: .venv\\Scripts\\python.exe tools\\check_gpu.py [画面番号]
 (macOS は .venv/bin/python tools/check_gpu.py [画面番号])
 
-1. 色: 値の分かっている色の帯を GPU で描き、BT.709 の計算結果と比べる
+1. 色: 値の分かっている色の帯を GPU で描き、BT.709 の計算結果と比べる (HQX と同じ 16bit とアルファ付きも)
 2. コマ: コマ送りしたとき、GPU が描いた絵に正しいフレーム番号が出ているか
 3. 速さ: 1080p / 120fps の動画を等速・0.5 倍・0.25 倍で、144fps と 240fps の動画を等速で再生し、
    描画できたコマ数を測る (目標は動画の fps と画面の Hz の小さい方)
@@ -123,6 +123,14 @@ def main():
             fmt, worst = color_error()
             results.append((f"色 HW デコード {fmt} (BT.709 との最大差)", f"{worst} 段階",
                             worst <= 2 and w.hw_decode and fmt != pix_fmt))
+
+    # HQX のデコード結果と同じ 16bit と、アルファ付き (アルファは捨てて表示する)。HQX は FFmpeg で書けないので FFV1 で作る
+    for pix_fmt in ("yuv422p16le", "yuva444p16le"):
+        path, _ = make_bars(pix_fmt=pix_fmt, codec="ffv1")
+        w.load(path)
+        wait(0.5)
+        fmt, worst = color_error()
+        results.append((f"色 {pix_fmt} → {fmt} (BT.709 との最大差)", f"{worst} 段階", worst <= 2))
 
     # 2. コマ (GPU が描いた絵に出ている番号)
     path = make_video(Fraction(120), 600, size=(1920, 1080), gop=120, crf=18)
