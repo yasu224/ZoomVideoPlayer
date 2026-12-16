@@ -4,27 +4,18 @@
 書き出しは裏のスレッドで行う (デコード・切り出し・拡大縮小・書き出しは FFmpeg の中で GIL を手放すので、
 画面は止まらない)。切り出しと拡大縮小は FFmpeg のフィルター (crop / scale) で行う。音声は書かない。
 
-HQX は FFmpeg に書き出す方式が無いので、自前のエンコーダ (hqx_enc。BoatViewer のものを元にしたもの) で 1 コマずつ
-符号にする。いったん簡単な AVI に書き、最後に FFmpeg で正しい AVI (索引付き。2GB を超えても読める OpenDML) に入れ直す。
-確かめてあるのは FFmpeg で読み戻せることだけで、EDIUS など Grass Valley の製品で読めるかは確かめていない。
+書き出し方式の選び方と HQX の書き込みは、入力の録画と同じもの (player_encode) を使う。
 """
 import os
 import threading
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 
-import numpy as np
-
 from player_core import YUV_FORMATS, VideoSource
-from player_live import PRORES_ENCODERS, open_encoder
+from player_encode import HqxWriter, encoder_candidates, open_first
 
 # 書き出しの種類: (保存の画面に出す名前, 拡張子, 種類)
 EXPORT_FORMATS = [("ProRes 422 HQ", ".mov", "prores"), ("H.264", ".mp4", "h264"), ("HEVC", ".mp4", "hevc"),
                   ("Grass Valley HQX", ".avi", "hqx")]
-# HQX の画質 (量子化の組の番号 0〜15。小さいほど細かい)。2 は 1080p 30fps の実際の映像で 150〜200 Mbps
-# (輝度の PSNR 53 dB ほど。hqx_enc の説明)。編集用の素材なので細かめにする
-HQX_QUALITY = 2
 # 解像度の選び方: (名前, 収める箱の大きさ。None なら元の画素のまま)
 EXPORT_SIZES = [("元の画素のまま", None), ("1920×1080 に収める", (1920, 1080)), ("3840×2160 に収める", (3840, 2160))]
 
@@ -55,26 +46,6 @@ def source_bits(pix_fmt):
         if f"p{bits}" in pix_fmt:
             return bits
     return 8
-
-
-def encoder_candidates(kind, ten_bit):
-    """種類ごとの FFmpeg の書き出し方式の候補 (書き出し方式, 渡す形式, 設定)。上から、使えて開けるものを使う。
-    HQX は FFmpeg で書けないので、ここには無い (Exporter が hqx_enc で書く)。
-
-    H.264 は 8bit 4:2:0 (どこでも再生できる)。HEVC は元が 10bit 以上なら 10bit (Main10) で書く。
-    VideoToolbox (macOS) はハードウェアで速い。ソフト (libx264 / libx265) は画質の段階 (crf) で書く。
-    """
-    import av
-    if kind == "prores":
-        table = [(codec, pix or "p210le", options) for codec, pix, options in PRORES_ENCODERS]
-    elif kind == "hevc" and ten_bit:
-        table = [("hevc_videotoolbox", "p010le", {"profile": "main10"}),
-                 ("libx265", "yuv420p10le", {"preset": "medium", "crf": "18"})]
-    elif kind == "hevc":
-        table = [("hevc_videotoolbox", "nv12", {}), ("libx265", "yuv420p", {"preset": "medium", "crf": "20"})]
-    else:
-        table = [("h264_videotoolbox", "nv12", {}), ("libx264", "yuv420p", {"preset": "medium", "crf": "16"})]
-    return [c for c in table if c[0] in av.codecs_available]
 
 
 def visible_rect(s, tx, ty, view_w, view_h, img_w, img_h):
@@ -122,40 +93,20 @@ class Exporter:
             self.error = None
             self.finished = False
             self._cancel = threading.Event()
-            self.hqx = kind == "hqx"
-            if self.hqx:
-                self._open_hqx()
+            bits = source_bits(self.src.pix_fmt)
+            self.hqx = None
+            if kind == "hqx":
+                # 元が 12 bit 以上なら 12 bit、それ以外は 10 bit の 4:2:2 で符号にする
+                self.hqx = HqxWriter(out_path, *size, self.rate, bits=12 if bits > 10 else 10)
+                self.codec, self.pix = self.hqx.codec, self.hqx.pix
             else:
-                self._open_encoder(kind)
+                candidates = encoder_candidates(kind, ten_bit=bits > 8)
+                self.container, self.stream, self.codec, self.pix = open_first(out_path, candidates, *size, self.rate)
+                self._copy_color()
         except Exception:
             self.src.close()
             raise
         self._thread = threading.Thread(target=self._run, name="exporter", daemon=True)
-
-    def _open_encoder(self, kind):
-        """FFmpeg の書き出し方式を、候補の上から開く (開けたものを使う)。"""
-        ten_bit = source_bits(self.src.pix_fmt) > 8
-        errors = []
-        for codec, pix, options in encoder_candidates(kind, ten_bit):
-            try:
-                self.container, self.stream = open_encoder(self.out_path, codec, pix, options, *self.size, self.rate)
-                self.codec, self.pix = codec, pix
-                break
-            except Exception as e:
-                errors.append(f"{codec}: {e}")
-        else:
-            raise RuntimeError("書き出し方式を開けません\n" + "\n".join(errors or ["使える書き出し方式がありません"]))
-        self._copy_color()
-
-    def _open_hqx(self):
-        """HQX の書き出しの準備: 渡す形式 (元が 12 bit 以上なら 12 bit、それ以外は 10 bit の 4:2:2) と、一時的な AVI。"""
-        import hqx_enc
-        self.hqx_bits = 12 if source_bits(self.src.pix_fmt) > 10 else 10
-        self.pix = f"yuv422p{self.hqx_bits}le"
-        self.codec = "HQX (C 版)" if hqx_enc._native() else "HQX (numpy 版。遅い)"
-        self._part = self.out_path + ".part"
-        self._raw = open(self._part, "wb")
-        self._raw.write(hqx_enc.avi_header(self.size[0], self.size[1], float(self.rate)))
 
     def _copy_color(self):
         """元の動画の色の情報 (BT.709 / BT.601、映像範囲 / フル範囲) を書き出す動画にも書く。"""
@@ -226,24 +177,31 @@ class Exporter:
 
     def _run(self):
         try:
-            if self.hqx:
-                self._write_hqx()
-            else:
-                for out in self._frames():
-                    for packet in self.stream.encode(out):
-                        self.container.mux(packet)
-                    self.done += 1
-                if not self._cancel.is_set():
+            for out in self._frames():
+                if self.hqx:
+                    self.hqx.write(out)
+                    self.done = self.hqx.written
+                    continue
+                for packet in self.stream.encode(out):
+                    self.container.mux(packet)
+                self.done += 1
+            if not self._cancel.is_set():
+                if self.hqx:
+                    self.hqx.close()             # 残りを書いて、正しい AVI に入れ直す
+                    self.done = self.hqx.written
+                else:
                     for packet in self.stream.encode():
                         self.container.mux(packet)
         except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
         finally:
-            if not self.hqx:
-                try:
+            try:
+                if self.hqx and (self._cancel.is_set() or self.error):
+                    self.hqx.cancel()
+                elif not self.hqx:
                     self.container.close()
-                except Exception as e:
-                    self.error = self.error or f"ファイルを閉じられません: {type(e).__name__}: {e}"
+            except Exception as e:
+                self.error = self.error or f"ファイルを閉じられません: {type(e).__name__}: {e}"
             self.src.close()
             if self._cancel.is_set():
                 try:
@@ -251,51 +209,3 @@ class Exporter:
                 except OSError:
                     pass
             self.finished = True
-
-    def _write_hqx(self):
-        """HQX: 何コマかを並べて符号にし (C 版は呼んでいる間 GIL を手放す)、順に一時的な AVI へ書く。
-        最後に FFmpeg で正しい AVI に入れ直す。"""
-        import hqx_enc
-        workers = max(1, min(8, os.cpu_count() or 1))
-        pending = deque()                      # 符号にしている途中のコマ (古い順)
-
-        def encode(frame):
-            planes = []
-            for plane, cols in zip(frame.planes[:3], (frame.width, (frame.width + 1) // 2, (frame.width + 1) // 2)):
-                a = np.frombuffer(plane, np.uint16).reshape(frame.height, plane.line_size // 2)
-                planes.append(a[:, :cols])
-            return hqx_enc.encode_yuv(*planes, self.hqx_bits, HQX_QUALITY)
-
-        def flush(n):
-            while len(pending) > n:
-                self._raw.write(hqx_enc.avi_chunk(pending.popleft().result()))
-                self.done += 1
-        try:
-            with ThreadPoolExecutor(workers, thread_name_prefix="hqx") as pool:
-                for out in self._frames():
-                    pending.append(pool.submit(encode, out))
-                    flush(workers * 2)
-                if not self._cancel.is_set():
-                    flush(0)
-        finally:
-            self._raw.close()
-        try:
-            if not self._cancel.is_set():
-                self._remux_hqx()
-        finally:
-            try:
-                os.remove(self._part)
-            except OSError:
-                pass
-
-    def _remux_hqx(self):
-        """一時的な AVI の HQX のコマを、そのまま (符号にし直さず) FFmpeg の AVI に入れ直す。"""
-        import av
-        with av.open(self._part, format="avi") as src, av.open(self.out_path, "w", format="avi") as dst:
-            ist = src.streams.video[0]
-            ost = dst.add_stream_from_template(ist, opaque=True)
-            for packet in src.demux(ist):
-                if packet.dts is None:
-                    continue
-                packet.stream = ost
-                dst.mux(packet)

@@ -311,8 +311,8 @@ class LiveMixin:
         self.rec_btn.setText("■ 録画停止")
 
     def ask_record_path(self):
-        """録画の保存先と書き出し方式の種類 (player_live.RECORD_FORMATS) を聞く。種類 (MP4 / QuickTime /
-        Matroska / ProRes 422 HQ) は前に選んだものを初めに選んでおく。やめたら (None, None)。"""
+        """録画の保存先と形式の種類 (player_live.RECORD_FORMATS) を聞く。種類 (HEVC / H.264 / ProRes 422 HQ /
+        Grass Valley HQX) は前に選んだものを初めに選んでおく。やめたら (None, None)。"""
         settings = self.settings()
         filters = player_live.record_filters()
         chosen = settings.value("live/record_filter", filters[0])

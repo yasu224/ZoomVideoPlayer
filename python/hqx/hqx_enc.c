@@ -163,12 +163,15 @@ static long finish(uint8_t *out, const long *offs, const BitWriter *bw, int w, i
 #define TABLES {mb_x, mb_y, slice_first, scale_luma, scale_chroma, zigzag, qs, lim, tab, \
                 dc_code, dc_len, ac_code, ac_len, eob_code, eob_len}
 
-// Y・Cb・Cr (4:2:2。uint16。値は 0〜(1 << bits) - 1 の映像の範囲) をそのまま符号にする (Zoom Video Player の書き出し用)。
-// RGB を経ないので、10 bit / 12 bit の動画の値が 8 bit に丸められない。bits は 8〜16 (12 bit に合わせて 2^(12 - bits) 倍する)。
-// y_stride / c_stride: 1 行の値の数。色差の幅は (w + 1) / 2。絵の外は端の値。
+// Y・Cb・Cr (4:2:2。uint16。値を shift ビット右へずらすと 0〜(1 << bits) - 1 の映像の範囲) をそのまま符号にする
+// (Zoom Video Player の書き出し・録画用)。RGB を経ないので、10 bit / 12 bit の動画の値が 8 bit に丸められない。
+// bits は 8〜16 (12 bit に合わせて 2^(12 - bits) 倍する)。y_stride / c_stride: 1 行の値の数。c_step: 色差の隣の値との
+// 間隔 (3 枚に分かれた形式は 1。SDI 入力の p210le のように Cb・Cr を交互に並べた形式は 2 で、cr = cb + 1。値は 16 bit の
+// 上位に詰めてあるので shift = 6)。色差の幅は (w + 1) / 2。絵の外は端の値。
 // 戻り値: 書いたバイト数。out が足りない・1 フレームが 16 MB 以上なら -1
 HQX_API long hqx_encode_yuv(const uint16_t *y, long y_stride, const uint16_t *cb, const uint16_t *cr, long c_stride,
-                    int w, int h, int bits, int quality, TABLE_ARGS, uint8_t *out, long cap) {
+                            int c_step, int w, int h, int bits, int shift, int quality, TABLE_ARGS,
+                            uint8_t *out, long cap) {
     if (cap < 59) return -1;
     const Tables T = TABLES;
     const float k = bits <= 12 ? (float)(1 << (12 - bits)) : 1.0f / (float)(1 << (bits - 12));
@@ -185,12 +188,12 @@ HQX_API long hqx_encode_yuv(const uint16_t *y, long y_stride, const uint16_t *cb
                 const uint16_t *yr = y + row * y_stride, *br = cb + row * c_stride, *rr = cr + row * c_stride;
                 for (int i = 0; i < 16; i++) {
                     const int c = x0 + i < w ? x0 + i : w - 1;
-                    Y[r * 16 + i] = yr[c] * k;
+                    Y[r * 16 + i] = (yr[c] >> shift) * k;
                 }
                 for (int i = 0; i < 8; i++) {
                     const int c = cx0 + i < hw ? cx0 + i : hw - 1;
-                    Cb[r * 8 + i] = br[c] * k;
-                    Cr[r * 8 + i] = rr[c] * k;
+                    Cb[r * 8 + i] = (br[(long)c * c_step] >> shift) * k;
+                    Cr[r * 8 + i] = (rr[(long)c * c_step] >> shift) * k;
                 }
             }
             encode_mb(&bw, Y, Cb, Cr, quality, &T);

@@ -94,17 +94,21 @@ DeckLink / UltraStudio（UltraStudio Mini Replay 12G などの再生用の機器
 - 再生ボタン / Space で「静止」と「ライブ」を切り替える。止めている間も拡大・ピクセル表示・ミニマップが使える
 - 拡大した絵を SDI 出力へも出せる（入力の fps に合わせて順番に並べる）。SDI 入力と同じ機器の SDI 出力を
   使うときは、出力をそのまま入力へつなぐ（折り返す）と映像が回り込むので注意
-- 「● 録画」/ R で、入力を .mp4 / .mov / .mkv に録画する（保存の画面の「ファイルの種類」で選ぶ。前に選んだ種類と
-  フォルダを覚える。音声は録らない）。10bit 4:2:2 の SDI 入力は HEVC の 10bit 4:2:2、
-  カメラは HEVC（使えなければ H.264）。Apple シリコンではハードウェアで書き出す（M1 で 1080p は 100fps 以上、
-  4K は 40fps 程度なので、4K 59.94 は書き出しが追いつかずコマを落とす。落としたコマ数は右上に出る）
-- 「ファイルの種類」で「ProRes 422 HQ (*.mov)」を選ぶと、Apple ProRes 422 HQ（10bit 4:2:2、編集用の中間コーデック。
-  EDIUS・Premiere・DaVinci Resolve・Final Cut Pro で扱える）で録画する。SDI 入力の 10bit はそのまま、カメラの
-  8bit 4:2:0 は 4:2:2 に広げて書く。macOS は VideoToolbox で書き出す（ProRes のハードウェアがある M1 Pro / Max
-  以降はハードウェア、無い M1 などは Apple のソフト。M1 でも 1080p / 4K の 59.94fps を落とさず書けた）。
-  Windows は FFmpeg のソフト（prores_ks）なので遅く（M1 で 1080p 34fps、4K 11fps）、速い PC でないと 60fps の
-  入力ではコマを落とす。量は 1080p で約 300 Mbps、4K で約 600 Mbps。
-  （Grass Valley の HQX は FFmpeg で書き出せないので、録画では選べない）
+- 「● 録画」/ R で、入力を録画する。形式は保存の画面の「ファイルの種類」で、開いた動画の書き出しと同じ 4 つから選ぶ
+  （前に選んだ種類とフォルダを覚える。音声は録らない）。書き出しが追いつかないコマは捨て、その数は右上と録画を止めたときに出る
+  - **HEVC**（.mov / .mp4 / .mkv）: 10bit 4:2:2 の SDI 入力は 10bit 4:2:2 のまま、カメラは 8bit 4:2:0。
+    Apple シリコンではハードウェアで書き出す
+  - **H.264**（.mov / .mp4 / .mkv）: どこでも再生できる 8bit 4:2:0（SDI 入力の 10bit 4:2:2 も 8bit 4:2:0 にする）
+  - **ProRes 422 HQ**（.mov / .mkv）: 10bit 4:2:2 の編集用の中間コーデック（EDIUS・Premiere・DaVinci Resolve・
+    Final Cut Pro で扱える）。カメラの 8bit 4:2:0 は 4:2:2 に広げて書く。macOS は VideoToolbox（ProRes のハードウェアが
+    ある M1 Pro / Max 以降はハードウェア、無い M1 などは Apple のソフト。M1 でも 1080p / 4K の 59.94fps を落とさず書けた）。
+    Windows は FFmpeg のソフト（prores_ks）なので遅く（M1 で 1080p 34fps、4K 11fps）、速い PC でないと 60fps の入力では
+    コマを落とす。量は 1080p で約 300 Mbps、4K で約 600 Mbps
+  - **Grass Valley HQX**（.avi）: 10bit 4:2:2。書き出しと同じ自前のエンコーダで、何コマかを並べて符号にする。SDI 入力の
+    10bit 4:2:2 は変換せずにそのまま読む。C 版があれば M1 で 1080p / 4K の 59.94fps を落とさず書けた（1080p で約 175 Mbps、
+    4K で約 400〜450 Mbps）。C 版が無い（Windows で Visual Studio が無いなど）と numpy 版になり、録画には間に合わない。
+    EDIUS などで読めるかは確かめていない
+  - Matroska (.mkv) は、録画中にアプリが落ちても、それまでの分が読める（MP4 / QuickTime は最後に目次を書くので読めない）
 - 右上に、入力の形式・信号の有無・受け取りと表示の fps・録画の時間と落としたコマ数が出る
 
 ## 配布用ビルド
@@ -183,6 +187,7 @@ DeckLink / UltraStudio（UltraStudio Mini Replay 12G などの再生用の機器
 | `assets/mary.ico`, `assets/mary.icns` | exe / .app のアイコン（`tools/make_icon.py` で作り直す） |
 | `player_live.py` | 映像入力（SDI 入力・カメラ）と録画 |
 | `player_export.py` | 開いた動画の書き出し（A-B 区間・拡大中の範囲を ProRes / H.264 / HEVC / HQX に） |
+| `player_encode.py` | 録画と書き出しで使う、書き出し方式の選び方と開き方、HQX の書き込み（HqxWriter） |
 | `hqx_enc.py`, `hqx_tables.py`, `hqx/hqx_enc.c`, `build_hqx_mac.sh` / `build_hqx.bat` | HQX のエンコーダ（numpy 版と C 版）とその符号表、C 版のビルド |
 | `player_capture.py` | カメラから読む側（別プロセス。Qt を読み込まない） |
 | `player_gui_live.py` | メインウィンドウの映像入力の部分（入力の選択、表示、静止、録画、統計） |

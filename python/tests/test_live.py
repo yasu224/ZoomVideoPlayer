@@ -1,6 +1,7 @@
 """映像入力まわり (player_live) のうち、機器の要らない部分のテスト: カメラの形式の選び方と録画。"""
 import os
 import tempfile
+import time
 import sys
 import unittest
 from unittest import mock
@@ -444,7 +445,7 @@ class UnpackV210Test(unittest.TestCase):
 class RecorderTest(unittest.TestCase):
     def test_records_10bit_422(self):
         """10bit 4:2:2 (P210) の入力を、10bit 4:2:2 の動画に書き出す。コマ数と色がおおよそ保たれる。"""
-        if player_live.pick_encoder("p210le") is None:
+        if player_live.pick_encoder("p210le", "hevc") is None:
             self.skipTest("書き出し方式がない")
         w, h, n = 320, 180, 30
         data = np.zeros(frame_size("p210le", w, h), np.uint8)
@@ -472,18 +473,17 @@ class RecorderTest(unittest.TestCase):
             self.assertLess(abs(int(np.median(gv)) - 700), 6)
 
     def test_containers(self):
-        """.mp4 / .mov / .mkv のどれにも書き出せて、読み直せる。HEVC は MP4 / MOV では hvc1 で入れる。"""
+        """HEVC / H.264 は .mp4 / .mov / .mkv のどれにも書き出せて、読み直せる。HEVC は MP4 / MOV では hvc1 で入れる。
+        H.264 は SDI の 10bit 4:2:2 でも 8bit 4:2:0 で書く。"""
         w, h, n = 64, 32, 10
-        for fmt in ("nv12", "p210le"):
-            if player_live.pick_encoder(fmt) is None:
+        for (name, exts, kind), fmt in [(f, fmt) for f in player_live.RECORD_FORMATS[:2] for fmt in ("nv12", "p210le")]:
+            if player_live.pick_encoder(fmt, kind) is None:
                 continue
             data = np.zeros(frame_size(fmt, w, h), np.uint8)
-            for ext, _, kind in player_live.RECORD_FORMATS:
-                if kind != "auto":
-                    continue
-                with self.subTest(fmt=fmt, ext=ext):
+            for ext in exts:
+                with self.subTest(fmt=fmt, kind=kind, ext=ext):
                     path = os.path.join(tempfile.mkdtemp(), "rec" + ext)
-                    rec = player_live.Recorder(path, fmt, w, h, Fraction(30))
+                    rec = player_live.Recorder(path, fmt, w, h, Fraction(30), kind)
                     for i in range(n):
                         rec.push(Picture(i / 30, fmt, w, h, data))
                     rec.stop()
@@ -491,26 +491,26 @@ class RecorderTest(unittest.TestCase):
                     with av.open(path) as c:
                         s = c.streams.video[0]
                         self.assertEqual(len(list(c.decode(s))), n)
-                        if s.codec_context.name == "hevc" and ext != ".mkv":
+                        self.assertEqual(s.codec_context.name, kind)
+                        if kind == "hevc" and ext != ".mkv":
                             self.assertEqual(s.codec_tag, "hvc1")
+                        if kind == "h264":
+                            self.assertEqual(s.codec_context.pix_fmt, "yuv420p")
 
     def test_record_path(self):
-        """保存の画面で拡張子を付けなかったときは、選んだ種類の拡張子を付ける。"""
-        filters = player_live.record_filters()
-        mkv = filters[[ext for ext, _, _ in player_live.RECORD_FORMATS].index(".mkv")]
-        self.assertEqual(player_live.record_path("C:/v/a", mkv), "C:/v/a.mkv")
-        self.assertEqual(player_live.record_path("C:/v/a.MOV", mkv), "C:/v/a.MOV")
-        self.assertEqual(player_live.record_path("C:/v/a", "?"), "C:/v/a" + player_live.RECORD_FORMATS[0][0])
-        self.assertEqual(player_live.record_choice(mkv), (".mkv", "auto"))
-
-    def test_record_path_prores(self):
-        """ProRes 422 HQ を選んだら、書き出し方式は ProRes で、MP4 などの名前でも QuickTime (.mov) にする。"""
-        prores = "ProRes 422 HQ (*.mov)"
-        self.assertIn(prores, player_live.record_filters())
+        """保存の画面で選んだ種類 (4 つ) と、使える拡張子。付いていなければ、その種類の標準の拡張子を付ける。"""
+        hevc, h264, prores, hqx = player_live.record_filters()
+        default = player_live.RECORD_FORMATS[0][1][0]
+        self.assertEqual(player_live.record_choice(hevc), (default, "hevc"))
+        self.assertEqual(player_live.record_choice(h264)[1], "h264")
         self.assertEqual(player_live.record_choice(prores), (".mov", "prores"))
-        self.assertEqual(player_live.record_path("C:/v/a", prores), "C:/v/a.mov")
+        self.assertEqual(player_live.record_choice(hqx), (".avi", "hqx"))
+        self.assertEqual(player_live.record_choice("QuickTime (*.mov)"), (default, "hevc"))   # 前の版で選んだ種類
+        self.assertEqual(player_live.record_path("C:/v/a", hevc), "C:/v/a" + default)
+        self.assertEqual(player_live.record_path("C:/v/a.mkv", h264), "C:/v/a.mkv")
         self.assertEqual(player_live.record_path("C:/v/a.MOV", prores), "C:/v/a.MOV")
-        self.assertEqual(player_live.record_path("C:/v/a.mp4", prores), "C:/v/a.mp4.mov")
+        self.assertEqual(player_live.record_path("C:/v/a.mp4", prores), "C:/v/a.mp4.mov")   # MP4 に ProRes は入らない
+        self.assertEqual(player_live.record_path("C:/v/a.mov", hqx), "C:/v/a.mov.avi")     # HQX は AVI だけ
 
     def check_prores(self, fmt, data, expect=None):
         """fmt の入力を ProRes 422 HQ で書き出し、HQ (apch) の 10bit 4:2:2 で全コマ読み直せるか確かめる。"""
@@ -553,9 +553,65 @@ class RecorderTest(unittest.TestCase):
         if "prores_ks" not in av.codecs_available:
             self.skipTest("prores_ks がない")
         broken = [("prores_ks", "rgb24", {}), ("prores_ks", "yuv422p10le", {"profile": "hq", "vendor": "apl0"})]
-        with mock.patch.object(player_live, "PRORES_ENCODERS", broken):
+        with mock.patch.object(player_live, "encoder_candidates", return_value=broken):
             rec = self.check_prores("p210le", np.zeros(frame_size("p210le", 320, 180), np.uint8))
         self.assertEqual(rec.pix, "yuv422p10le")
+
+    def test_records_hqx(self):
+        """SDI 入力 (10bit 4:2:2) とカメラ (8bit 4:2:0) を Grass Valley HQX の AVI で書き出せる。10bit の値は保たれる。"""
+        w, h, n = 320, 180, 12
+        data = np.zeros(frame_size("p210le", w, h), np.uint8)
+        y, uv = plane_views(data, "p210le", w, h)
+        y[:] = 500 << 6
+        uv[:, 0::2], uv[:, 1::2] = 300 << 6, 700 << 6
+        cases = [("p210le", data, (500, 300, 700)), ("nv12", np.full(frame_size("nv12", w, h), 128, np.uint8), None)]
+        for fmt, pic, expect in cases:
+            with self.subTest(fmt=fmt):
+                path = os.path.join(tempfile.mkdtemp(), "rec.avi")
+                rec = player_live.Recorder(path, fmt, w, h, Fraction(60000, 1001), kind="hqx")
+                for i in range(n):
+                    rec.push(Picture(i / 60, fmt, w, h, pic))
+                rec.stop()
+                self.assertIsNone(rec.error)
+                self.assertEqual((rec.written, rec.dropped), (n, 0))
+                self.assertFalse(os.path.exists(path + ".part"))
+                with av.open(path) as c:
+                    s = c.streams.video[0]
+                    frames = list(c.decode(s))
+                    self.assertEqual((s.codec_context.name, s.codec_tag, len(frames)), ("hqx", "CHQX", n))
+                    if expect:
+                        got = np.empty(frame_size("yuv422p10le", w, h), np.uint8)
+                        write_frame(got, frames[-1], "yuv422p10le", w, h)
+                        for plane, value in zip(yuv_planes(got, "yuv422p10le", w, h), expect):
+                            self.assertLess(abs(int(np.median(plane)) - value), 3)
+
+    def test_hqx_failure_keeps_recorded_part(self):
+        """HQX の録画が途中で失敗しても (ディスクが満杯など)、それまでに書けた分は正しい AVI で残る。"""
+        import player_encode
+        w, h = 64, 32
+        calls = [0]
+        original = player_encode.HqxWriter._encode
+
+        def failing(self, frame):
+            calls[0] += 1
+            if calls[0] > 20:
+                raise OSError("No space left on device")
+            return original(self, frame)
+        path = os.path.join(tempfile.mkdtemp(), "rec.avi")
+        with mock.patch.object(player_encode.HqxWriter, "_encode", failing):
+            rec = player_live.Recorder(path, "nv12", w, h, Fraction(30), kind="hqx")
+            data = np.zeros(frame_size("nv12", w, h), np.uint8)
+            for i in range(60):
+                rec.push(Picture(i / 30, "nv12", w, h, data))
+                time.sleep(0.002)
+            rec.stop(timeout=10)
+        self.assertIn("No space left", rec.error or "")
+        self.assertFalse(rec.unfinished)
+        with av.open(path) as c:
+            n = len(list(c.decode(video=0)))
+        self.assertGreater(n, 0)
+        self.assertLessEqual(n, 20)
+        self.assertFalse(os.path.exists(path + ".part"))
 
     def test_encode_failure_does_not_hang_stop(self):
         """書き出しが途中で失敗しても (ディスクが満杯など)、止めるときに固まらず、失敗を知らせる。"""

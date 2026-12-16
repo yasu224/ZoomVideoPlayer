@@ -20,6 +20,7 @@ import player_capture as capture
 import player_sdi
 from player_capture import camera_names
 from player_core import attach_shared_memory, fill_frame, frame_size, unlink_shared_memory
+from player_encode import HqxWriter, encoder_candidates, open_first
 from player_frames import Picture
 from player_os import IS_MAC
 
@@ -339,109 +340,49 @@ class CameraInput:
 
 
 # ---------- 録画 ----------
-# 録画の種類: (拡張子, 保存の画面に出す名前, 書き出し方式の種類)。拡張子で入れ物が決まる (FFmpeg が拡張子から選ぶ)。
-# 書き出し方式の種類は "auto" (入力に合わせて HEVC / H.264) か "prores" (Apple ProRes 422 HQ。編集用の
-# 10bit 4:2:2。EDIUS などの編集ソフトで扱いやすい)。ProRes は QuickTime (.mov) に入れる。
-# 先頭がその OS の標準 (Windows は MP4、macOS は QuickTime)
-RECORD_FORMATS = ([(".mov", "QuickTime", "auto"), (".mp4", "MP4", "auto"), (".mkv", "Matroska", "auto")] if IS_MAC
-                  else [(".mp4", "MP4", "auto"), (".mov", "QuickTime", "auto"), (".mkv", "Matroska", "auto")]) + \
-                 [(".mov", "ProRes 422 HQ", "prores")]
+# 録画の種類: (保存の画面に出す名前, 使える拡張子 (先頭がその種類の標準), 形式の種類 (player_encode))。
+# 拡張子で入れ物が決まる (FFmpeg が拡張子から選ぶ)。HEVC / H.264 は MP4 / QuickTime / Matroska のどれにも入る
+# (Matroska は録画中にアプリが落ちても、それまでの分が読める)。ProRes は QuickTime か Matroska、HQX は AVI。
+# 先頭は HEVC (入力に合わせ、SDI の 10bit 4:2:2 は 4:2:2 のまま)。標準の入れ物は Windows は MP4、macOS は QuickTime
+_MOVIE_EXTS = (".mov", ".mp4", ".mkv") if IS_MAC else (".mp4", ".mov", ".mkv")
+RECORD_FORMATS = [("HEVC", _MOVIE_EXTS, "hevc"), ("H.264", _MOVIE_EXTS, "h264"),
+                  ("ProRes 422 HQ", (".mov", ".mkv"), "prores"), ("Grass Valley HQX", (".avi",), "hqx")]
 
 
 def record_filters():
-    """保存の画面の種類の一覧 (「MP4 (*.mp4)」など)。RECORD_FORMATS と同じ順。"""
-    return [f"{name} (*{ext})" for ext, name, _ in RECORD_FORMATS]
+    """保存の画面の種類の一覧 (「HEVC (*.mov *.mp4 *.mkv)」など)。RECORD_FORMATS と同じ順。"""
+    return [f"{name} ({' '.join('*' + e for e in exts)})" for name, exts, _ in RECORD_FORMATS]
 
 
 def record_choice(chosen_filter):
-    """保存の画面で選んだ種類の (拡張子, 書き出し方式の種類)。知らない種類ならその OS の標準。"""
+    """保存の画面で選んだ種類の (標準の拡張子, 形式の種類)。知らない種類 (前の版で選んだものなど) なら先頭。"""
     filters = record_filters()
-    ext, _, kind = RECORD_FORMATS[filters.index(chosen_filter) if chosen_filter in filters else 0]
-    return ext, kind
+    _, exts, kind = RECORD_FORMATS[filters.index(chosen_filter) if chosen_filter in filters else 0]
+    return exts[0], kind
 
 
 def record_path(path, chosen_filter):
-    """保存の画面で選んだ名前に、録画できる拡張子が付いていなければ、選んだ種類の拡張子を付ける。
-    ProRes を選んだときは、QuickTime (.mov) 以外の拡張子なら .mov を付ける (MP4 には ProRes を入れられない)。"""
-    ext, kind = record_choice(chosen_filter)
-    allowed = [ext] if kind == "prores" else [e for e, _, _ in RECORD_FORMATS]
-    return path if os.path.splitext(path)[1].lower() in allowed else path + ext
+    """保存の画面で選んだ名前に、その種類で使える拡張子が付いていなければ、標準の拡張子を付ける
+    (MP4 には ProRes を、AVI 以外には HQX を入れられない)。"""
+    filters = record_filters()
+    _, exts, _ = RECORD_FORMATS[filters.index(chosen_filter) if chosen_filter in filters else 0]
+    return path if os.path.splitext(path)[1].lower() in exts else path + exts[0]
 
 
-# 書き出し方式の候補: (書き出し方式, 書き出し方式に渡す形式, 設定)。上から、使えて開けるものを使う。
-# 渡す形式が None なら、入力の形式 (SDI の p210le / カメラの nv12) のまま渡す (CPU で変換しない)。
-# "auto" は入力の形式ごと。10bit 4:2:2 の SDI 入力は HEVC の 10bit 4:2:2 (Apple シリコンではハードウェア) で残す
-ENCODERS = {
-    "p210le": [("hevc_videotoolbox", "p210le", {"profile": "main42210"}),
-               ("libx265", "yuv422p10le", {"preset": "ultrafast"}), ("libx264", "yuv422p10le", {"preset": "ultrafast"})],
-    "nv12": [("hevc_videotoolbox", "nv12", {}), ("h264_videotoolbox", "nv12", {}),
-             ("libx264", "nv12", {"preset": "ultrafast"})],
-}
-# ProRes 422 HQ は入力によらず 10bit 4:2:2 で書く (カメラの 8bit 4:2:0 も 4:2:2 に広げる)。
-# macOS は VideoToolbox (ProRes のハードウェアがある Apple シリコン (M1 Pro / Max 以降) ではハードウェア、
-# 無い Mac (M1 など) では allow_sw で Apple のソフトの書き出し)。入力の形式のまま渡し、4:2:2 に広げるのも
-# VideoToolbox に任せる (M1 のソフトで 1080p 250〜350 コマ/秒、4K 80〜115 コマ/秒。CPU で p210le に
-# 変換してから渡すより 4 割ほど速く、変換の 1 コマ 2〜5 ms も要らない)。
-# 開けない Mac と Windows は FFmpeg の prores_ks (ソフト。M1 で 1080p 34 コマ/秒、4K 11 コマ/秒なので、
-# 速い PC でないと 60fps の入力ではコマを捨てる。捨てたコマ数は録画を止めたときに知らせる)
-PRORES_ENCODERS = [("prores_videotoolbox", None, {"profile": "hq", "allow_sw": "1"}),
-                   ("prores_ks", "yuv422p10le", {"profile": "hq", "vendor": "apl0"})]
-
-
-# 表に無い入力の形式 (Windows の dshow のカメラは gpu_format で yuv420p / yuvj420p / yuvj422p などになる) は
-# 入力のまま libx264 に渡す (nv12 の表を使うと毎コマ CPU で nv12 に変換し、4:2:2 は 4:2:0 に落ちていた)
-OTHER_ENCODERS = [("libx264", None, {"preset": "ultrafast"})]
-
-
-def encoder_candidates(fmt, kind="auto"):
-    """この PC で使える書き出し方式の候補 (上から試す)。"""
-    import av
-    table = PRORES_ENCODERS if kind == "prores" else ENCODERS.get(fmt, OTHER_ENCODERS)
-    return [c for c in table if c[0] in av.codecs_available]
-
-
-def open_encoder(path, codec, pix, options, width, height, rate):
-    """path に codec で書き出す (入れ物, ストリーム) を開く。開けなければ例外 (作りかけのファイルは消す)。
-
-    録画 (Recorder) と、開いた動画の書き出し (player_export) で使う。options に "crf" があるソフトの書き出しと
-    ProRes (画質の段階で量が決まる) 以外は、画素数と fps に比べた量 (1080p 60fps で 60 Mbps ほど) にする。
-    """
-    import av
-    container = av.open(path, "w")
-    try:
-        stream = container.add_stream(codec, rate=rate)
-        stream.width, stream.height, stream.pix_fmt = width, height, pix
-        stream.time_base = 1 / rate
-        if not codec.startswith("prores") and "crf" not in options:
-            stream.bit_rate = int(60_000_000 * width * height * float(rate) / (1920 * 1080 * 60))
-        if codec.startswith(("hevc", "libx265")) and os.path.splitext(path)[1].lower() in (".mp4", ".mov"):
-            stream.codec_tag = "hvc1"            # Apple の再生ソフト (QuickTime など) は hev1 の HEVC を開けない
-        if codec == "prores_ks":
-            stream.thread_type, stream.thread_count = "SLICE", 0     # コアの数だけ並べて書く
-        stream.options = dict(options)
-        stream.codec_context.open()              # ここで開けるか確かめる (VideoToolbox の ProRes など)
-    except Exception:
-        container.close()
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        raise
-    return container, stream
-
-
-def pick_encoder(fmt, kind="auto"):
-    """使える書き出し方式の最初の候補 (書き出し方式, 渡す形式, 設定)。無ければ None。"""
-    candidates = encoder_candidates(fmt, kind)
+def pick_encoder(fmt, kind="hevc"):
+    """録画に使える最初の書き出し方式の候補 (書き出し方式, 渡す形式, 設定)。無ければ None。HQX は常に書ける。"""
+    if kind == "hqx":
+        return ("hqx", "yuv422p10le", {})
+    candidates = encoder_candidates(kind, fmt, realtime=True)
     return candidates[0] if candidates else None
 
 
 class Recorder:
-    """入力のコマを動画に書き出す (入れ物は path の拡張子: .mp4 / .mov / .mkv)。
+    """入力のコマを動画に書き出す (形式は kind: "hevc" / "h264" / "prores" / "hqx"。入れ物は path の拡張子)。
     書き出しは裏のスレッドで行い、追いつかないコマは捨てて数える。
 
-    kind="auto": 10bit 4:2:2 の SDI 入力は HEVC の 10bit 4:2:2 (Apple シリコンではハードウェアで書き出す)、
-    カメラは HEVC / H.264 で残す。kind="prores": Apple ProRes 422 HQ (10bit 4:2:2) で残す。
+    HEVC: 10bit 4:2:2 の SDI 入力は HEVC の 10bit 4:2:2、カメラは 8bit 4:2:0 (Apple シリコンではハードウェア)。
+    H.264: 8bit 4:2:0。ProRes: Apple ProRes 422 HQ (10bit 4:2:2)。HQX: Grass Valley HQX (10bit 4:2:2。HqxWriter)。
     書き出し方式は候補を上から開いてみて、開けたものを使う (ProRes のハードウェアが無い Mac など)。
     音声は録らない。
     """
@@ -450,20 +391,15 @@ class Recorder:
     QUEUE_BYTES = 1024 * 1024 * 1024  # ただし待つコマの写しはこの量まで (4K の 10bit 4:2:2 は 1 コマ 33MB
                                       # あり、2 秒分だと 4GB になる。遅いソフトの書き出しではずっと満杯になる)
 
-    def __init__(self, path, fmt, width, height, rate, kind="auto"):
-        candidates = encoder_candidates(fmt, kind)
-        if not candidates:
-            raise RuntimeError("使える書き出し方式がありません")
+    def __init__(self, path, fmt, width, height, rate, kind="hevc"):
         self.path, self.fmt, self.width, self.height, self.rate = path, fmt, width, height, rate
-        errors = []
-        for codec, pix, options in candidates:
-            try:
-                self._open(codec, pix or fmt, options)
-                break
-            except Exception as e:
-                errors.append(f"{codec}: {e}")
+        self.hqx = None
+        if kind == "hqx":
+            self.hqx = HqxWriter(path, width, height, rate)
+            self.codec, self.pix = self.hqx.codec, self.hqx.pix
         else:
-            raise RuntimeError("書き出し方式を開けません\n" + "\n".join(errors))
+            candidates = encoder_candidates(kind, fmt, realtime=True)
+            self.container, self.stream, self.codec, self.pix = open_first(path, candidates, width, height, rate)
         self.written = 0
         self.dropped = 0
         self.error = None
@@ -473,11 +409,6 @@ class Recorder:
         self._queue = queue.Queue(maxsize=max(4, int(frames)))
         self._thread = threading.Thread(target=self._run, name="recorder", daemon=True)
         self._thread.start()
-
-    def _open(self, codec, pix, options):
-        """書き出し方式 codec で、path に書き出す準備をする。開けなければ例外 (作りかけのファイルは消す)。"""
-        self.container, self.stream = open_encoder(self.path, codec, pix, options, self.width, self.height, self.rate)
-        self.codec, self.pix = codec, pix
 
     def push(self, picture):
         """表示した入力のコマを渡す (書き出し方式に渡すフレームへ直接写して、すぐ戻る)。"""
@@ -496,25 +427,37 @@ class Recorder:
             self.dropped += 1
 
     def _run(self):
+        ok = False
         try:
             while True:
                 frame = self._queue.get()
                 if frame is None:
                     break
+                if self.hqx:
+                    self.hqx.write(frame)        # 形式の変換も HqxWriter が並べて行う
+                    self.written = self.hqx.written
+                    continue
                 if self.pix != self.fmt:
                     frame = frame.reformat(format=self.pix)
                 frame.pts = self.written
                 for packet in self.stream.encode(frame):
                     self.container.mux(packet)
                 self.written += 1
-            for packet in self.stream.encode():
-                self.container.mux(packet)
+            if not self.hqx:
+                for packet in self.stream.encode():
+                    self.container.mux(packet)
+            ok = True
         except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
             self._drain()                    # 止めるときの put(None) が、満杯の待ち行列で止まらないように
         finally:
             try:
-                self.container.close()       # 最後の書き込み (MOV / MP4 の目次) に失敗したら、壊れたファイル
+                if self.hqx:
+                    # 残りを書いて、正しい AVI に入れ直す。途中で失敗したときも、それまでに書けた分は残す
+                    self.hqx.close(keep_pending=ok)
+                    self.written = self.hqx.written
+                else:
+                    self.container.close()   # 最後の書き込み (MOV / MP4 の目次) に失敗したら、壊れたファイル
             except Exception as e:
                 self.error = self.error or f"ファイルを閉じられません: {type(e).__name__}: {e}"
 

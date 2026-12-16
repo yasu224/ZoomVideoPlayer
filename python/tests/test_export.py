@@ -11,6 +11,7 @@ import numpy as np
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
+import player_encode
 import player_export
 from player_export import Exporter, export_choice, export_filters, export_path, fit_size, visible_rect
 from tests.videos import make_video, read_index_frame
@@ -82,7 +83,7 @@ class ExporterTest(unittest.TestCase):
         """A-B 区間のコマ (両端を含む) を、過不足なく順に書き出す。fps は元のまま。"""
         src = make_video(Fraction(120), 300, gop=60)
         for kind, codec in (("prores", "prores"), ("h264", "h264"), ("hevc", "hevc")):
-            if not player_export.encoder_candidates(kind, False):
+            if not player_encode.encoder_candidates(kind):
                 continue
             with self.subTest(kind=kind):
                 ex, out = self.export(kind, src, 70 / 120, 149 / 120, (0, 0, 320, 180), (320, 180))
@@ -110,7 +111,7 @@ class ExporterTest(unittest.TestCase):
         """10bit の動画は、ProRes 422 HQ と HEVC で 10bit のまま書く (値も保たれる)。"""
         src = make_video(Fraction(60), 30, pix_fmt="yuv422p10le")
         for kind, fmts in (("prores", ("yuv422p10le",)), ("hevc", ("yuv420p10le", "p010le"))):
-            if not player_export.encoder_candidates(kind, True):
+            if not player_encode.encoder_candidates(kind, ten_bit=True):
                 continue
             with self.subTest(kind=kind):
                 ex, out = self.export(kind, src, 0, 9 / 60, (0, 0, 320, 180), (320, 180))

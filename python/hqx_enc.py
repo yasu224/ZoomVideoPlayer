@@ -293,7 +293,7 @@ def _load_native():
     except (OSError, AttributeError):
         return None
     p, i, n = ctypes.c_void_p, ctypes.c_int, ctypes.c_long     # C の long (Windows では 32 bit) に合わせる
-    fn.argtypes = [p, n, p, p, n, i, i, i, i, *([p] * 15), p, n]
+    fn.argtypes = [p, n, p, p, n, i, i, i, i, i, i, *([p] * 15), p, n]
     fn.restype = n
     return fn
 
@@ -324,11 +324,14 @@ def _capacity(w: int, h: int) -> int:
     return HEADER_SIZE + ((w + 15) // 16) * ((h + 15) // 16) * 2600 + 64  # マクロブロック 1 つは最大でも 2.6 kB 未満
 
 
-def encode_yuv(y: np.ndarray, cb: np.ndarray, cr: np.ndarray, bits: int, quality: int = QUALITY_DEFAULT) -> bytes:
-    """Y・Cb・Cr（4:2:2。uint16 の 2 次元配列。値は bits ビットの映像の範囲。色差の幅は (幅 + 1) // 2）→ HQX の 1 フレーム。
+def encode_yuv(y: np.ndarray, cb: np.ndarray, cr: np.ndarray, bits: int, quality: int = QUALITY_DEFAULT,
+               shift: int = 0) -> bytes:
+    """Y・Cb・Cr（4:2:2。uint16 の 2 次元配列。値を shift ビット右へずらすと bits ビットの映像の範囲。色差の幅は
+    (幅 + 1) // 2）→ HQX の 1 フレーム。
 
     RGB を経ずに 12 bit の値にして符号にするので、10 bit の動画の値が 8 bit に丸められない。速い版があればそれで、
-    無ければ numpy で作る（encode_planes）。配列は行の途中が詰まっていなくてよい（行ごとの間隔 strides を使う）
+    無ければ numpy で作る（encode_planes）。配列は写さずにそのまま読む: 行の途中が詰まっていなくてよく（行の間隔）、
+    色差は 1 つおきでもよい（SDI 入力の p210le のように Cb・Cr を交互に並べた形式を uv[:, 0::2] / uv[:, 1::2] で渡す）
     """
     h, w = y.shape
     native = _native()
@@ -336,15 +339,18 @@ def encode_yuv(y: np.ndarray, cb: np.ndarray, cr: np.ndarray, bits: int, quality
         arrays = (*_native_layout(w, h), *_native_tables(quality))
         cap = _capacity(w, h)
         out = np.empty(cap, np.uint8)
-        y, cb, cr = (np.ascontiguousarray(a) if a.strides[1] != 2 else a for a in (y, cb, cr))
-        if cb.strides[0] == cr.strides[0]:
-            n = native(y.ctypes.data, y.strides[0] // 2, cb.ctypes.data, cr.ctypes.data, cb.strides[0] // 2,
-                          w, h, bits, quality, *(a.ctypes.data for a in arrays), out.ctypes.data, cap)
-            if n > 0:
-                return out[:n].tobytes()
-            if n == -1 and cap >= 1 << 24:
-                raise ValueError("HQX の 1 フレームが大きすぎます（16 MB 以上）")
+        if y.strides[1] != 2:
+            y = np.ascontiguousarray(y)
+        if cb.strides != cr.strides or cb.strides[1] % 2 or cb.strides[0] % 2:
+            cb, cr = np.ascontiguousarray(cb), np.ascontiguousarray(cr)
+        n = native(y.ctypes.data, y.strides[0] // 2, cb.ctypes.data, cr.ctypes.data, cb.strides[0] // 2,
+                   cb.strides[1] // 2, w, h, bits, shift, quality, *(a.ctypes.data for a in arrays), out.ctypes.data, cap)
+        if n > 0:
+            return out[:n].tobytes()
+        if n == -1 and cap >= 1 << 24:
+            raise ValueError("HQX の 1 フレームが大きすぎます（16 MB 以上）")
     k = np.float32(2.0 ** (12 - bits))
+    y, cb, cr = ((a >> shift) if shift else a for a in (y, cb, cr))
     return encode_planes(y.astype(np.float32) * k, cb.astype(np.float32) * k, cr.astype(np.float32) * k, w, h, quality)
 
 
