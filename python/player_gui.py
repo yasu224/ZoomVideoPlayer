@@ -13,22 +13,24 @@ PySide6 で画面を作り、PyAV (FFmpeg) で動画をデコードする。モ�
 
 起動は zoom_player.py から行う。
 """
+import os
 import queue
 import time
 from collections import deque
 
 from player_core import END_OF_FILE, WRAP, VideoSource, even_size, gpu_format, probe_hw, probe_sw
+from player_export import EXPORT_SIZES, Exporter, export_choice, export_filters, export_path, fit_size, visible_rect
 from player_frames import BackFiller, Decoder, FrameCache, make_picture
 import player_sdi
 from player_gui_live import LiveMixin
 from player_os import IS_MAC, KeepRunning, raise_ui_thread_priority
 from player_view import CpuView, GpuWindow, gpu_wanted
 from player_vsync import VsyncLock, VsyncTimer, vsync_lock_step
-from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtCore import QRectF, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
-    QMessageBox, QPushButton, QSizePolicy, QSlider, QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
+    QMessageBox, QProgressDialog, QPushButton, QSizePolicy, QSlider, QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 COMMON_FPS = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 119.88, 120, 144, 240]
@@ -77,6 +79,7 @@ Home / End\t先頭 / 末尾のフレーム
 L\tループ再生 ON / OFF
 [ / ]\t区間ループの開始点 A / 終了点 B
 \\\t区間ループ解除
+E\t書き出し (A-B 区間、無ければ全体の、拡大中の範囲を動画に)
 F\tフルスクリーン
 
 入力 (カメラ・SDI 入力) を表示しているとき
@@ -186,6 +189,7 @@ class MainWindow(LiveMixin, QMainWindow):
         self.pending = None
         # pending の後ろに届いているコマ (next_picture が先を見るために受け取ったもの。tick が順に使う)
         self.ahead = deque()
+        self.exporter = None          # 書き出し中の Exporter (export_video)
         self.loop_on = False
         self.point_a = None
         self.point_b = None
@@ -405,7 +409,9 @@ class MainWindow(LiveMixin, QMainWindow):
         self.a_btn = self._button("A", lambda: self.set_point("A"), "区間ループの開始点 ([)")
         self.b_btn = self._button("B", lambda: self.set_point("B"), "区間ループの終了点 (])")
         self.clear_btn = self._button("A-B解除", self.clear_ab, "区間ループ解除 (\\)")
-        for w in (self.loop_btn, self.a_btn, self.b_btn, self.clear_btn):
+        self.export_btn = self._button("書き出し", self.export_video,
+                                       "A-B 区間 (無ければ全体) の、拡大中の範囲を動画に書き出す (E)")
+        for w in (self.loop_btn, self.a_btn, self.b_btn, self.clear_btn, self.export_btn):
             row2.addWidget(w)
         row2.addSpacing(12)
         row2.addWidget(QLabel("速度"))
@@ -447,7 +453,7 @@ class MainWindow(LiveMixin, QMainWindow):
         live = self.live is not None
         self.play_btn.setEnabled(on or live)
         for w in (self.prev_btn, self.next_btn, self.slider, self.a_btn, self.b_btn, self.loop_btn,
-                  self.fps_combo, self.speed_combo, self.hw_check):
+                  self.fps_combo, self.speed_combo, self.hw_check, self.export_btn):
             w.setEnabled(on and not live)
         self.clear_btn.setEnabled(on and not live and (self.point_a is not None or self.point_b is not None))
         self.rec_btn.setVisible(live)
@@ -1245,6 +1251,7 @@ class MainWindow(LiveMixin, QMainWindow):
             Qt.Key_BracketLeft: lambda: self.set_point("A"), Qt.Key_BracketRight: lambda: self.set_point("B"),
             Qt.Key_Backslash: self.clear_ab, Qt.Key_yen: self.clear_ab,   # 日本語キーボードの \ は ¥
             Qt.Key_F: self.toggle_fullscreen,
+            Qt.Key_E: self.export_video,
         }
         if self.live:
             # 入力を表示している間は、動画ファイルの操作 (シーク・コマ送り・ループ) は使わない
@@ -1262,7 +1269,98 @@ class MainWindow(LiveMixin, QMainWindow):
         else:
             super().keyPressEvent(e)
 
+    # ---------- 書き出し ----------
+    def export_range(self):
+        """書き出す範囲 (最初のコマの秒, 最後のコマの秒)。A・B が無ければ動画の最初・最後のコマ。"""
+        last = max(0.0, self.src.duration - 0.5 / self.fps())
+        end = self.point_b if self.point_b is not None else last
+        return self.loop_start(), min(end, last)
+
+    def export_crop(self):
+        """書き出す画像の範囲 (x, y, 幅, 高さ)。画面で拡大している範囲 (全体表示なら画像全体)。"""
+        v = self.view
+        if not v.has_image():
+            return 0, 0, self.frame_w, self.frame_h
+        return visible_rect(v.s, v.tx, v.ty, v.width(), v.height(), self.frame_w, self.frame_h)
+
+    def export_video(self):
+        """A-B 区間 (無ければ全体) の、拡大中の範囲を動画に書き出す。解像度と保存先・形式を聞いてから、
+        裏で書き出す (進み具合を出し、中止できる)。"""
+        if not self.src or self.live or self.exporter:
+            return
+        self.pause()
+        settings = self.settings()
+        start, end = self.export_range()
+        count = round((end - start) * self.fps()) + 1
+        crop = self.export_crop()
+        sizes = [fit_size(crop[2], crop[3], box) for _, box in EXPORT_SIZES]
+        items = [f"{name} ({w}×{h})" for (name, _), (w, h) in zip(EXPORT_SIZES, sizes)]
+        current = settings.value("export/size", 0, type=int)
+        info = (f"範囲: {fmt_time(start)} 〜 {fmt_time(end)} ({count} コマ)\n"
+                f"切り出し: {crop[2]}×{crop[3]} (左上 {crop[0]}, {crop[1]})\n\n解像度:")
+        item, ok = QInputDialog.getItem(self, "書き出し", info, items, min(current, len(items) - 1), False)
+        if not ok:
+            return
+        index = items.index(item)
+        settings.setValue("export/size", index)
+        filters = export_filters()
+        chosen = settings.value("export/filter", filters[0])
+        chosen = chosen if chosen in filters else filters[0]
+        folder = settings.value("export/dir", "") or os.path.dirname(self.path) or QStandardPaths.writableLocation(
+            QStandardPaths.MoviesLocation)
+        base = os.path.splitext(os.path.basename(self.path))[0]
+        default = os.path.join(folder, f"{base}_{time.strftime('%Y%m%d_%H%M%S')}{export_choice(chosen)[0]}")
+        path, chosen = QFileDialog.getSaveFileName(self, "書き出しの保存先", default, ";;".join(filters), chosen)
+        if not path:
+            return
+        path = export_path(path, chosen)
+        if os.path.abspath(path) == os.path.abspath(self.path):
+            QMessageBox.warning(self, "書き出し", "開いている動画と同じファイルには書き出せません。")
+            return
+        settings.setValue("export/filter", chosen)
+        settings.setValue("export/dir", os.path.dirname(path))
+        try:
+            exporter = Exporter(self.path, path, export_choice(chosen)[1], start, end, crop, sizes[index],
+                                pixelated=self.view.pixelated)
+        except Exception as e:
+            QMessageBox.warning(self, "書き出し", f"書き出しを始められません。\n{e}")
+            return
+        self.exporter = exporter
+        # 使っている書き出し方式も出す (HQX の numpy 版など、遅い方式で書いていると分かるように)
+        progress = QProgressDialog(f"{os.path.basename(path)} に書き出しています… ({exporter.codec})", "中止", 0,
+                                   exporter.total, self)
+        progress.setWindowTitle("書き出し")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        timer = QTimer(self)
+        timer.setInterval(100)
+
+        def poll():
+            progress.setValue(exporter.done)
+            if progress.wasCanceled():
+                exporter.cancel()
+            if not exporter.finished:
+                return
+            timer.stop()
+            progress.close()
+            self.exporter = None
+            if exporter.cancelled:
+                return
+            note = f"{exporter.done} コマを書き出しました ({exporter.codec}, {sizes[index][0]}×{sizes[index][1]})"
+            if exporter.error:
+                QMessageBox.warning(self, "書き出し", f"書き出し中に問題がありました。\n{exporter.error}\n{note}")
+            else:
+                QMessageBox.information(self, "書き出し", f"{path}\n{note}")
+        timer.timeout.connect(poll)
+        exporter.start()
+        timer.start()
+
     def closeEvent(self, e):
+        if self.exporter is not None:     # 書き出しの途中で閉じたら、中止して書きかけを消す
+            self.exporter.cancel()
+            self.exporter.wait(10)
         self.arm_timer.stop()
         self.pause()
         self.exit_live()

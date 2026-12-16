@@ -13,6 +13,11 @@ python/sdi/*.exp
 python/sdi/*.lib
 # カメラを AVFoundation で読むライブラリ (build_cam_mac.sh で作り直せる)
 python/cam/*.dylib
+# HQX の書き出しの速い版 (build_hqx_mac.sh / build_hqx.bat で作り直せる)
+python/hqx/*.dylib
+python/hqx/*.dll
+python/hqx/*.exp
+python/hqx/*.lib
 
 # OS
 .DS_Store

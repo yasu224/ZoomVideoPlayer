@@ -138,6 +138,21 @@ DeckLink / UltraStudio（UltraStudio Mini Replay 12G などの再生用の機器
 - デコードが強制 fps に追いつかないときは、止まらずに、出せる速さで全コマを順に表示します
   （バッジに「デコードが追いつかないため、出せる速さで全コマ表示 (スロー)」と出ます）
 - ループ再生（`L`）、A-B 区間ループ（`[` `]`、解除は `\` か `¥`）
+- 「書き出し」/ `E` で、A-B 区間（無ければ動画全体）の、画面で拡大している範囲を動画に書き出す。
+  解像度は「元の画素のまま」「1920×1080 に収める」「3840×2160 に収める」から、形式は保存の画面の
+  「ファイルの種類」で ProRes 422 HQ (.mov) / H.264 (.mp4) / HEVC (.mp4) / Grass Valley HQX (.avi) から選ぶ
+  （前に選んだものを覚える）。
+  コマは元の fps のまま 1 コマも足し引きしない。10bit 以上の動画は ProRes と HEVC では 10bit で書く。
+  「ピクセル表示」中は拡大を最近傍にする（画面と同じ見え方）。書き出しは裏で行い、進み具合を出して中止もできる。
+  macOS は VideoToolbox で書くので速い（M1 で 1080p は 185〜200 コマ/秒、拡大して 4K にすると 55 コマ/秒ほど）。
+  音声は書かない
+- HQX は FFmpeg に書き出す方式が無いので、自前のエンコーダ（`hqx_enc.py`。BoatViewer のものを元に、YUV を直接
+  受け取れるようにしたもの）で書く。10bit の動画は 10bit のまま（12bit 以上は 12bit）、4:2:2・画質の段階 2
+  （1080p 30fps で 150〜200 Mbps ほど）。C 版（`hqx/hqx_enc.c`。`build_mac.sh` / `build.bat` が `build_hqx_mac.sh` /
+  `build_hqx.bat` で作って同梱する）があれば M1 で 1080p 220 コマ/秒、4K に拡大して 73 コマ/秒。無ければ numpy 版で
+  書き、とても遅い（1080p で 1 コマ 0.2 秒ほど）。**確かめてあるのは FFmpeg で読み戻せて元の絵に戻ることだけで、
+  EDIUS など Grass Valley の製品で読めるかは確かめていない**（ヘッダのうちデコーダが見ないビットに何を入れるべきか
+  分からないため 0 にしてある）。符号表は FFmpeg（LGPL 2.1 以降）の libavcodec/hqxvlc.c のもの
 - 右上に「描画 ○ / ○ fps」「デコード ○ fps」「画面 ○ Hz」と、追いつかない原因を表示
 
 操作の一覧は画面の「操作方法」ボタンで見られます。音声は再生しません（映像の確認用）。
@@ -167,6 +182,8 @@ DeckLink / UltraStudio（UltraStudio Mini Replay 12G などの再生用の機器
 | `player_brand.py`, `assets/mary.svg` | MARY のロゴ（操作パネルの右端と、動画を開く前の画面）とアプリのアイコンの絵 |
 | `assets/mary.ico`, `assets/mary.icns` | exe / .app のアイコン（`tools/make_icon.py` で作り直す） |
 | `player_live.py` | 映像入力（SDI 入力・カメラ）と録画 |
+| `player_export.py` | 開いた動画の書き出し（A-B 区間・拡大中の範囲を ProRes / H.264 / HEVC / HQX に） |
+| `hqx_enc.py`, `hqx_tables.py`, `hqx/hqx_enc.c`, `build_hqx_mac.sh` / `build_hqx.bat` | HQX のエンコーダ（numpy 版と C 版）とその符号表、C 版のビルド |
 | `player_capture.py` | カメラから読む側（別プロセス。Qt を読み込まない） |
 | `player_gui_live.py` | メインウィンドウの映像入力の部分（入力の選択、表示、静止、録画、統計） |
 | `player_os.py` | OS ごとの違いがある処理（画面のスレッドの優先度、裏に回っても OS に遅らせない設定） |

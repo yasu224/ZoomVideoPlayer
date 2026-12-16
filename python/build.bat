@@ -10,6 +10,8 @@ if not exist ".venv\Scripts\python.exe" (
 rem SDI 出力用のライブラリ。DeckLink SDK か Visual Studio が見つからなければ SDI 出力なしでビルドする
 rem フォルダ付きで呼ぶ (NoDefaultCurrentDirectoryInExePath が設定されていると今のフォルダから探さないため)
 call "%~dp0build_sdi.bat" || echo SDI 出力なしでビルドします
+rem HQX の書き出しの速い版。Visual Studio が無ければ numpy 版で書く (とても遅い)
+call "%~dp0build_hqx.bat" || echo HQX の書き出しは numpy 版で行います
 ".venv\Scripts\pyinstaller.exe" --noconfirm --clean --distpath dist --workpath build ZoomVideoPlayer.spec || goto :error
 echo.
 if "%ZVP_ONEFILE%"=="1" (

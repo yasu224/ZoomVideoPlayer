@@ -51,6 +51,10 @@ SDI_BINARIES = [(SDI_LIB, "sdi")] if os.path.exists(SDI_LIB) else []
 CAM_LIB = os.path.join("cam", "libzvp_avcam.dylib")
 if MAC and os.path.exists(CAM_LIB):
     SDI_BINARIES.append((CAM_LIB, "cam"))
+# HQX の書き出しの速い版 (build_hqx_mac.sh / build_hqx.bat で作ったもの) があれば一緒に入れる。無ければ numpy 版で書く
+HQX_LIB = os.path.join("hqx", "libzvp_hqx.dylib" if MAC else "zvp_hqx.dll")
+if os.path.exists(HQX_LIB):
+    SDI_BINARIES.append((HQX_LIB, "hqx"))
 
 a = Analysis(
     ["zoom_player.py"],
@@ -60,7 +64,9 @@ a = Analysis(
     # アイコンのファイルは下の EXE / BUNDLE で使う
     datas=[(os.path.join("assets", "mary.svg"), "assets"),
            (os.path.join("assets", "shaders", "*.qsb"), os.path.join("assets", "shaders"))],
-    excludes=["tkinter"],      # PySide6.QtQuick は Python 側でも QtNetwork・QtQml を読み込むので外さない
+    excludes=["tkinter"],
+    # HQX の書き出し (player_export) は使うときに読み込むので明示する
+    hiddenimports=["hqx_enc", "hqx_tables"],      # PySide6.QtQuick は Python 側でも QtNetwork・QtQml を読み込むので外さない
     noarchive=False,
 )
 a.binaries = [b for b in a.binaries if keep(b)]

@@ -400,6 +400,36 @@ def encoder_candidates(fmt, kind="auto"):
     return [c for c in table if c[0] in av.codecs_available]
 
 
+def open_encoder(path, codec, pix, options, width, height, rate):
+    """path に codec で書き出す (入れ物, ストリーム) を開く。開けなければ例外 (作りかけのファイルは消す)。
+
+    録画 (Recorder) と、開いた動画の書き出し (player_export) で使う。options に "crf" があるソフトの書き出しと
+    ProRes (画質の段階で量が決まる) 以外は、画素数と fps に比べた量 (1080p 60fps で 60 Mbps ほど) にする。
+    """
+    import av
+    container = av.open(path, "w")
+    try:
+        stream = container.add_stream(codec, rate=rate)
+        stream.width, stream.height, stream.pix_fmt = width, height, pix
+        stream.time_base = 1 / rate
+        if not codec.startswith("prores") and "crf" not in options:
+            stream.bit_rate = int(60_000_000 * width * height * float(rate) / (1920 * 1080 * 60))
+        if codec.startswith(("hevc", "libx265")) and os.path.splitext(path)[1].lower() in (".mp4", ".mov"):
+            stream.codec_tag = "hvc1"            # Apple の再生ソフト (QuickTime など) は hev1 の HEVC を開けない
+        if codec == "prores_ks":
+            stream.thread_type, stream.thread_count = "SLICE", 0     # コアの数だけ並べて書く
+        stream.options = dict(options)
+        stream.codec_context.open()              # ここで開けるか確かめる (VideoToolbox の ProRes など)
+    except Exception:
+        container.close()
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    return container, stream
+
+
 def pick_encoder(fmt, kind="auto"):
     """使える書き出し方式の最初の候補 (書き出し方式, 渡す形式, 設定)。無ければ None。"""
     candidates = encoder_candidates(fmt, kind)
@@ -446,29 +476,8 @@ class Recorder:
 
     def _open(self, codec, pix, options):
         """書き出し方式 codec で、path に書き出す準備をする。開けなければ例外 (作りかけのファイルは消す)。"""
-        import av
-        container = av.open(self.path, "w")
-        try:
-            stream = container.add_stream(codec, rate=self.rate)
-            stream.width, stream.height, stream.pix_fmt = self.width, self.height, pix
-            stream.time_base = 1 / self.rate
-            if not codec.startswith("prores"):
-                # 1080p 60fps で 60 Mbps ほど (画素数と fps に比べる)。ProRes は画質の段階 (HQ) で量が決まる
-                stream.bit_rate = int(60_000_000 * self.width * self.height * float(self.rate) / (1920 * 1080 * 60))
-            if codec.startswith(("hevc", "libx265")) and os.path.splitext(self.path)[1].lower() in (".mp4", ".mov"):
-                stream.codec_tag = "hvc1"            # Apple の再生ソフト (QuickTime など) は hev1 の HEVC を開けない
-            if codec == "prores_ks":
-                stream.thread_type, stream.thread_count = "SLICE", 0     # コアの数だけ並べて書く
-            stream.options = dict(options)
-            stream.codec_context.open()              # ここで開けるか確かめる (VideoToolbox の ProRes など)
-        except Exception:
-            container.close()
-            try:
-                os.remove(self.path)
-            except OSError:
-                pass
-            raise
-        self.container, self.stream, self.codec, self.pix = container, stream, codec, pix
+        self.container, self.stream = open_encoder(self.path, codec, pix, options, self.width, self.height, self.rate)
+        self.codec, self.pix = codec, pix
 
     def push(self, picture):
         """表示した入力のコマを渡す (書き出し方式に渡すフレームへ直接写して、すぐ戻る)。"""
