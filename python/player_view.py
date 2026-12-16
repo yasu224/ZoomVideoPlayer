@@ -303,7 +303,7 @@ class CpuView(ViewBase, QWidget):
 
 
 def yuv_matrix(bt709, full_range, bits=8):
-    """YUV → RGB の係数 (列ごと = Y, U, V の寄与、OpenGL の列優先) とオフセット。
+    """YUV → RGB の係数 (列ごと = Y, U, V の寄与。シェーダーの mat3 と同じ列優先) とオフセット。
 
     値は「bits ビットの最大値を 1」とした 0〜1 で受け取る (シェーダーで scale を掛けた後)。
     """
@@ -387,7 +387,7 @@ def picture_key(pic):
 # ---------- GPU 描画 (Qt Quick / QRhi) ----------
 #
 # 映像は Qt Quick のウィンドウ (GpuWindow) の中の QQuickRhiItem (VideoItem) に描く。Qt の QRhi を通すので、
-# macOS では Metal、Windows では Direct3D で直接描く (OpenGL を使わない)。
+# macOS では Metal、Windows では Direct3D で直接描く (環境変数 QSG_RHI_BACKEND=opengl などで変えられる)。
 # 描画は GUI のスレッドで行う (QSG_RENDER_LOOP=basic)。描画用のスレッドに分けると、Python の処理が
 # 2 つのスレッドで GIL を取り合ううえ、書き換えの知らせ (frameSwapped) の直後に次のコマを選ぶ流れ
 # (player_vsync) が崩れるため。環境変数は最初の Qt Quick のウィンドウを作る前に読まれる。
@@ -395,6 +395,7 @@ os.environ.setdefault("QSG_RENDER_LOOP", "basic")
 
 SDI_COLLECT_MS = 10    # 停止中など書き換えが来ないときに、SDI 用に描いた絵の読み出しを頼むまでの待ち
 SDI_TARGETS = 4        # SDI 用に描く先の数 (描いたもの・読み出し中・送っている途中のものがあるため)
+ORPHAN_RENDERS = 8     # 手放した読み出しの受け皿を持っておく描画の回数 (Qt の同時に進む書き換えは 2〜3 回)
 FLOAT = 4
 PRELOAD_GIVE_UP = 4    # 先に送ったコマがこの回数続けて使われなかったら、先に送るのを控える
 PRELOAD_RETRY = 30     # 控えている間も、この回数に 1 回は送ってみる (当たるようになったら戻す)
@@ -464,7 +465,6 @@ class TextureSet:
         self.layout = None
         self.key = None
         self.srbs = {}          # このテクスチャを使う QRhiShaderResourceBindings (作り置き)
-        self.generation = 0     # テクスチャを作り直した回数 (作り置きの印に使う)
 
     def release(self):
         for t in self.textures:
@@ -517,17 +517,37 @@ class VideoRenderer(QQuickRhiItemRenderer):
         self._preloaded = None  # 先に送って、まだ使われていないコマの印 (picture_key)
         self._preload_misses = 0    # 先に送ったコマが続けて使われなかった回数
         self._preload_skips = 0     # 控えている間に、送らなかった回数
+        self._rhi = None        # 資源を作った QRhi (作り直されたら資源も作り直す)
+        self._renders = 0       # 描いた回数 (手放した読み出しの受け皿を持っておく長さを数える)
+        # 読み出しを頼んだまま使わなくなった受け皿 (QRhiReadbackResult, 手放した回)。Qt が後で結果を書き込むので、
+        # すぐ捨てると消えたメモリに書かれる。届くか、十分な回数 (ORPHAN_RENDERS) 描くまで持っておく
+        self._orphans = []
 
     # ---------- 準備 ----------
     def initialize(self, cb):
-        if self.ready:
+        """描く先が変わるたび (大きさが変わったときなど) に呼ばれる。資源は最初の 1 回だけ作るが、
+        QRhi 自体が作り直されたとき (Windows でドライバが再起動したときなど) は、古い QRhi の資源を
+        使えないので作り直す。"""
+        rhi = self.rhi()
+        if self.ready and rhi is self._rhi:
             return
+        if self.ready:
+            self._forget_resources()
         try:
             self._create()
+            self._rhi = rhi
             self.ready = True
-            self.view._on_initialized(self.rhi())
+            self.view._on_initialized(rhi)
         except Exception as e:
             self.view.fail(f"{type(e).__name__}: {e}")
+
+    def _forget_resources(self):
+        """古い QRhi で作ったものを手放す (古い QRhi と一緒に片付いている)。描き直しで作り直す。"""
+        self.ready = False
+        self.front = 0
+        self.sdi_targets, self.sdi_codes, self.sdi_drawn, self.sdi_pending, self.sdi_done = [], None, None, [], []
+        self.sdi_ps, self._uniforms, self._preloaded, self._orphans = {}, {}, None, []
+        self.view._sdi_key = None
 
     def _create(self):
         rhi = self.rhi()
@@ -677,7 +697,6 @@ class VideoRenderer(QQuickRhiItemRenderer):
                     raise RuntimeError("テクスチャを作れません")
                 tset.textures.append(t)
             tset.layout = layout
-            tset.generation += 1
         raw = pic.data.reshape(-1)
         offset = 0
         for n, (tex, (cols, rows)) in enumerate(zip(tset.textures, sizes)):
@@ -772,6 +791,10 @@ class VideoRenderer(QQuickRhiItemRenderer):
     def _render(self, cb):
         v = self.view
         rhi = self.rhi()
+        self._renders += 1
+        if self._orphans:
+            self._orphans = [(r, n) for r, n in self._orphans
+                             if r.data.isEmpty() and self._renders - n < ORPHAN_RENDERS]
         u = rhi.nextResourceUpdateBatch()
         if self._first is not None:
             u.merge(self._first)
@@ -796,9 +819,9 @@ class VideoRenderer(QQuickRhiItemRenderer):
                 self._set_uniforms(u, self.ubufs[1],
                                    video_uniforms(self.corr, matrix, offset, scale, semi, ndc_rect(mini, W, H)))
                 srbs.append(self._srb(self.front, ("mini", nearest), self.ubufs[1]))
-            image = v.overlay_image(mini)
+            image = v.overlay_image(mini, size)
         else:
-            image = v.placeholder_image()
+            image = v.placeholder_image(size)
         self._overlay(image, u)
         if self.sdi_drawn is not None:
             self._read_sdi(u)
@@ -858,7 +881,8 @@ class VideoRenderer(QQuickRhiItemRenderer):
             return
         TW, H = out.texels, out.height
         target = next((t for t in self._sdi_targets_for(TW, H) if t.state == "free"), None)
-        if target is None:                # 送るのが追いつかず、描く先が空いていない
+        if target is None:                # 送るのが追いつかず、描く先が空いていない。空いたら描き直す
+            v._poll_sdi_later(SDI_COLLECT_MS)
             return
         rhi = self.rhi()
         pic = v.picture
@@ -879,11 +903,11 @@ class VideoRenderer(QQuickRhiItemRenderer):
             cb.setShaderResources(srb)
         elif out.ten_bit:
             # 1 回目: 2 画素ごとに色を変換してコード値を書く。2 回目: それを v210 に詰める
-            ctex, crt, crpd, CW, _, gen = self._sdi_codes_for(TW * 3 // 4, H)
+            ctex, crt, crpd, CW, _ = self._sdi_codes_for(TW * 3 // 4, H)
             self._set_uniforms(u, self.sdi_ubufs[0], sdi_uniforms(matrix, offset, scale, semi, 1.0, out.width, H, CW, xform))
             self._set_uniforms(u, self.sdi_ubufs[1], sdi_uniforms(matrix, offset, scale, semi, 2.0, out.width, H, CW, xform))
             srb1 = self._srb(self.front, ("sdi1", nearest), self.sdi_ubufs[0], self.dummy)
-            srb2 = self._srb(self.front, ("sdi2", nearest, gen), self.sdi_ubufs[1], ctex)
+            srb2 = self._srb(self.front, ("sdi2", nearest), self.sdi_ubufs[1], ctex)
             cb.beginPass(crt, QColor(0, 0, 0, 0), ds, u)
             cb.setGraphicsPipeline(self._sdi_pipeline("codes", crpd))
             cb.setViewport(QRhiViewport(0, 0, CW, H))
@@ -932,6 +956,7 @@ class VideoRenderer(QQuickRhiItemRenderer):
         """
         if self.sdi_targets and (self.sdi_targets[0].width, self.sdi_targets[0].height) != (width, height):
             for t in self.sdi_targets:
+                self._abandon(t)
                 t.release()
             self.sdi_pending = []
             self.sdi_drawn = None
@@ -945,12 +970,13 @@ class VideoRenderer(QQuickRhiItemRenderer):
         c = self.sdi_codes
         if c is not None and c[3:5] == (width, height):
             return c
-        gen = 0
         if c is not None:
+            for tset in self.sets:           # 古いテクスチャを読む作り置きの srb も捨てる
+                for key in [k for k in tset.srbs if k[0] == "sdi2"]:
+                    tset.srbs.pop(key).destroy()
             c[1].destroy()
             c[2].destroy()
             c[0].destroy()
-            gen = c[5] + 1
         rhi = self.rhi()
         tex = rhi.newTexture(QRhiTexture.RGBA16F, QSize(width, height), 1, QRhiTexture.RenderTarget)
         tex.create()
@@ -958,8 +984,14 @@ class VideoRenderer(QQuickRhiItemRenderer):
         rpd = rt.newCompatibleRenderPassDescriptor()
         rt.setRenderPassDescriptor(rpd)
         rt.create()
-        self.sdi_codes = (tex, rt, rpd, width, height, gen)
+        self.sdi_codes = (tex, rt, rpd, width, height)
         return self.sdi_codes
+
+    def _abandon(self, t):
+        """t の読み出しをもう使わない。まだ届いていなければ、受け皿を _orphans に移して持っておく。"""
+        if t.result is not None and t.result.data.isEmpty():
+            self._orphans.append((t.result, self._renders))
+        t.result = None
 
     def _read_sdi(self, u):
         """前に描いた SDI の絵の読み出しを頼む (u に積む。待たない)。"""
@@ -989,6 +1021,7 @@ class VideoRenderer(QQuickRhiItemRenderer):
                 break                # 順番を守るため、これより新しいものも待つ
             self.sdi_pending.pop(0)
             if t.out is not current:
+                self._abandon(t)
                 t.state = "free"
                 continue
             self._submit_sdi(t)
@@ -1104,18 +1137,19 @@ class GpuWindow(ViewBase, QQuickWindow):
         super().resizeEvent(e)
 
     # ---------- 文字や枠 ----------
-    def _paint_image(self, key, paint):
-        """文字や枠 (paint) を描いた透明な画像。中身が変わったときだけ描き直す。
+    def _paint_image(self, key, paint, size):
+        """文字や枠 (paint) を描いた透明な画像 (描く先と同じ size 画素)。中身が変わったときだけ描き直す。
 
         毎コマ QPainter で文字を描くと 1.5 ms ほどかかり、144Hz (1 回 6.9 ms) では重い。
         同じ画像のままならテクスチャへも送り直さない (VideoRenderer._overlay)。
+        大きさは描く先の画素数に合わせる。自分で幅 × 拡大率を丸めると、Windows の 125% / 150% などでは
+        Qt の丸めと 1 画素違うことがあり、文字や枠が 1 画素ずれてにじむ。
         """
-        dpr = self.devicePixelRatio()
-        key = (self.width(), self.height(), dpr) + key
+        w, h = max(1, size.width()), max(1, size.height())
+        key = (w, h, self.width(), self.height()) + key
         if key != self._overlay_key:
-            image = QImage(max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr)),
-                           QImage.Format_RGBA8888_Premultiplied)
-            image.setDevicePixelRatio(dpr)
+            image = QImage(w, h, QImage.Format_RGBA8888_Premultiplied)
+            image.setDevicePixelRatio(w / max(1, self.width()))
             image.fill(Qt.transparent)
             painter = QPainter(image)
             paint(painter)
@@ -1123,14 +1157,14 @@ class GpuWindow(ViewBase, QQuickWindow):
             self._overlay, self._overlay_key = image, key
         return self._overlay
 
-    def overlay_image(self, mini):
+    def overlay_image(self, mini, size):
         key = (self.stats_text, self.stats_warn, round(self.zoom_level(), 2),
                None if self.sel is None else self.sel.getRect(),
                None if mini is None else (round(self.s, 6), round(self.tx, 1), round(self.ty, 1)))
-        return self._paint_image(key, lambda p: self.draw_overlays(p, mini))
+        return self._paint_image(key, lambda p: self.draw_overlays(p, mini), size)
 
-    def placeholder_image(self):
-        return self._paint_image(("placeholder", self.placeholder), self.draw_placeholder)
+    def placeholder_image(self, size):
+        return self._paint_image(("placeholder", self.placeholder), self.draw_placeholder, size)
 
     # ---------- SDI 出力 ----------
     def sdi_state(self):
@@ -1148,7 +1182,8 @@ class GpuWindow(ViewBase, QQuickWindow):
         描き直す (それらは描くときに行う)。"""
         self._sdi_poll = False
         r = getattr(self.item, "renderer", None)
-        if r is not None and (r.sdi_drawn is not None or r.sdi_pending or r.sdi_done):
+        if r is not None and (r.sdi_drawn is not None or r.sdi_pending or r.sdi_done
+                              or (self.sdi is not None and self.sdi_state() != self._sdi_key)):
             self.update()
 
     def _sdi_again(self):

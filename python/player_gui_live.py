@@ -209,7 +209,7 @@ class LiveMixin:
             self.setup_camera_wb(source.device)
         self.set_enabled(bool(self.src))
         self.update_sdi_sequence()
-        self.timer.start()
+        self.timer.start(2)          # 静止中の録画へのコマ渡しがあるので細かく回す (on_timer)
         self.view.render_soon()
 
     def exit_live(self):
@@ -340,7 +340,10 @@ class LiveMixin:
         note = f"{recorder.written} コマを書き出しました"
         if recorder.dropped:
             note += f" (書き出しが追いつかず {recorder.dropped} コマを落としました)"
-        if recorder.error:
+        if recorder.unfinished:
+            QMessageBox.warning(self, "録画", f"30 秒待っても書き出しが終わりませんでした。ファイルが壊れているかもしれません。"
+                                f"\n{recorder.path}\n{note}")
+        elif recorder.error:
             QMessageBox.warning(self, "録画", f"録画中に問題がありました。\n{recorder.error}\n{note}")
         else:
             QMessageBox.information(self, "録画", f"{recorder.path}\n{note}")

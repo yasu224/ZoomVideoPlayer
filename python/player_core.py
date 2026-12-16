@@ -314,8 +314,6 @@ def yuv_samples(fmt, width, height, data, count=16000):
     解像度によらず count 個ほどになるよう、縦横同じ間隔 (偶数) で取り、その位置の Y と色差を組にする
     (色差は縮んでいる分だけ間隔を詰めて読む)。4K でも 1080p と同じ手間で済む。
     """
-    import math
-
     import numpy as np
     step = max(2, 2 * round(math.sqrt(width * height / count) / 2))
 
@@ -509,8 +507,19 @@ def decode_worker(path, fmt, shm_name, slots, cmd_q, ready_q, free_q, clock_valu
     import numpy as np
 
     ready_q = _CountedQueue(ready_q, sent)
-    shm = attach_shared_memory(shm_name)
-    src = VideoSource(path, hw=hw)
+    try:
+        shm = attach_shared_memory(shm_name)
+        src = VideoSource(path, hw=hw)
+    except Exception as e:
+        # 開けない (ハードウェアデコードを始められないなど)。黙って終わると画面側は再生を押しても何も
+        # 起きないので、再生の命令ごとにエラーとして返す
+        error = f"デコードを始められません: {type(e).__name__}: {e}"
+        started.set()
+        while (cmd := cmd_q.get())[0] != "quit":
+            if cmd[0] == "play":
+                ready_q.put((cmd[1], END_OF_FILE, error))
+                ready_q.put((cmd[1], SESSION_END, None))
+        return
     w, h = even_size(fmt, src.width, src.height)
     shape = frame_size(fmt, w, h)
     nbytes = int(np.prod(shape))
@@ -529,6 +538,7 @@ def decode_worker(path, fmt, shm_name, slots, cmd_q, ready_q, free_q, clock_valu
             ready_q.put((session, END_OF_FILE, f"{type(e).__name__}: {e}"))
         ready_q.put((session, SESSION_END, None))
     del views
+    src.close()
     shm.close()
 
 

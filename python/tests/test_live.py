@@ -557,6 +557,26 @@ class RecorderTest(unittest.TestCase):
             rec = self.check_prores("p210le", np.zeros(frame_size("p210le", 320, 180), np.uint8))
         self.assertEqual(rec.pix, "yuv422p10le")
 
+    def test_encode_failure_does_not_hang_stop(self):
+        """書き出しが途中で失敗しても (ディスクが満杯など)、止めるときに固まらず、失敗を知らせる。"""
+        if player_live.pick_encoder("nv12") is None:
+            self.skipTest("書き出し方式がない")
+        path = os.path.join(tempfile.mkdtemp(), "rec.mov")
+        rec = player_live.Recorder(path, "nv12", 64, 32, Fraction(30))
+        rec._queue.maxsize = 4
+
+        class BrokenStream:
+            def encode(self, frame=None):
+                raise OSError("No space left on device")
+        rec.stream = BrokenStream()
+        data = np.zeros(frame_size("nv12", 64, 32), np.uint8)
+        for i in range(40):                  # 待ち行列 (4 コマ) より多く渡す
+            rec.push(Picture(i / 30, "nv12", 64, 32, data))
+        rec.stop(timeout=5)
+        self.assertFalse(rec.unfinished)
+        self.assertIn("No space left", rec.error)
+        self.assertGreater(rec.dropped, 0)
+
     def test_drops_other_sizes(self):
         """入力の形式が途中で変わったコマは、録画に入れずに数える。"""
         if player_live.pick_encoder("nv12") is None:

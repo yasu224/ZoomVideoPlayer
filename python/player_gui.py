@@ -36,6 +36,10 @@ SPEEDS = [0.1, 0.25, 0.5, 1, 1.5, 2, 4]
 # ハードウェアデコードは、開くときに測った速さが動画の fps のこれだけ倍あるときだけ使う。1 コマずつ順に
 # 解くので 4K 10bit では 60fps 前後が限界で、届かないと再生でコマが落ちる。開くときの短い測定は、
 # 続けて解いたときより 15% ほど速く出るので、その分の余裕を見る。足りなければソフトで解く
+# 「動画を開く」の種類。業務用カメラのファイルは .MXF / .MTS のように大文字のことが多く、大文字・小文字を
+# 区別するファイル選びもあるので、両方並べる
+VIDEO_PATTERNS = " ".join(f"*.{e} *.{e.upper()}" for e in
+                          ("mp4", "mov", "mkv", "avi", "webm", "mxf", "m4v", "mts", "m2ts", "ts", "wmv"))
 HW_FPS_MARGIN = 1.15
 # ハードウェアデコードがこれ (動画の fps の何倍) に届かないときは、ソフトの速さも測って速いほうを使う。
 # デコードに余裕が無いと、ループの折り返しや再生の開始でキーフレームから読み直す分 (240fps の動画で
@@ -204,6 +208,9 @@ class MainWindow(LiveMixin, QMainWindow):
         self.sdi_sent_mark = 0       # 統計の表示で、前回までに送ったコマ数
         self.stats_dt = 0.5          # 統計の表示の間隔 (秒)
 
+        # 再生中・入力の表示中に回す。CPU 描画では tick (コマを選んで描く) を、入力の静止中は録画へのコマ渡しを
+        # 行うので細かく回す。GPU 描画の再生では書き換えが止まったときの見張りだけなので粗くてよい
+        # (2 ms のままだと毎秒 500 回 GUI のスレッドを起こし、Windows では高精度のタイマーで電力も使う)
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.setInterval(2)
@@ -572,7 +579,7 @@ class MainWindow(LiveMixin, QMainWindow):
     def open_dialog(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "動画を開く", "",
-            "動画 (*.mp4 *.mov *.mkv *.avi *.webm *.mxf *.m4v *.mts *.m2ts *.ts *.wmv);;すべてのファイル (*)")
+            f"動画 ({VIDEO_PATTERNS});;すべてのファイル (*)")
         if path:
             self.load(path)
 
@@ -589,12 +596,15 @@ class MainWindow(LiveMixin, QMainWindow):
         if self.live:                 # 動画を開いたら入力の表示はやめる
             self.show_input_file()
         self.pause()
+        src = None
         try:
             src = VideoSource(path)
             first = src.frame_at(0.0, src.fps)
             if first is None:
                 raise ValueError("フレームを読み込めません")
         except Exception as e:
+            if src is not None:
+                src.close()          # 閉じないと Windows ではファイルが使用中のまま残る
             QMessageBox.warning(self, "開けません", f"この動画は開けませんでした。\n{path}\n\n{e}")
             return
         if self.src:
@@ -868,7 +878,7 @@ class MainWindow(LiveMixin, QMainWindow):
             self.decoder.play(*params)
         self.update_display_period()
         self.decoded_mark = self.decoder.decoded.value
-        self.timer.start()
+        self.timer.start(10 if isinstance(self.view, GpuWindow) else 2)
         self.update_sdi_sequence()
 
     def pause(self):
@@ -930,8 +940,11 @@ class MainWindow(LiveMixin, QMainWindow):
         """
         if not isinstance(self.view, GpuWindow):
             return 0.0
-        per_swap = self.lock.step if self.lock else self.speed() / self.hz
-        return per_swap + 0.5 / self.fps()
+        return self.per_swap() + 0.5 / self.fps()
+
+    def per_swap(self):
+        """画面の書き換え 1 回で進む動画内の秒。"""
+        return self.lock.step if self.lock else self.speed() / self.hz
 
     # GPU 描画では、コマを選ぶのは画面の書き換えの直後だけにする。基準の時刻は、書き換えの知らせの
     # 届いた時刻から揺れを除いた推定 (VsyncTimer)。再生中は毎回描き直して、この流れを途切れさせない。
@@ -996,7 +1009,7 @@ class MainWindow(LiveMixin, QMainWindow):
     def update_display_period(self):
         """デコード側に、画面の書き換え 1 回で進む動画内の秒を知らせる (出せないコマを間引く)。"""
         if self.decoder:
-            self.decoder.clock.set_display_period(self.lock.step if self.lock else self.speed() / self.hz)
+            self.decoder.clock.set_display_period(self.per_swap())
 
     def restart_clock(self, t):
         """再生の時計を t から始める。GPU 描画では直前の書き換えの時刻を起点にする。"""
@@ -1032,8 +1045,7 @@ class MainWindow(LiveMixin, QMainWindow):
             return None
         slot, t = self.pending
         if self.decoder.clock.started and time.perf_counter() - self.starved_at >= 0.5:
-            per_swap = self.lock.step if self.lock else self.speed() / self.hz
-            limit = self.pick_time() + self.lookahead() + per_swap     # 次の書き換えで選べる時刻の上限
+            limit = self.pick_time() + self.lookahead() + self.per_swap()     # 次の書き換えで選べる時刻の上限
             i = 0
             while t <= limit:
                 if i == len(self.ahead):
@@ -1148,8 +1160,7 @@ class MainWindow(LiveMixin, QMainWindow):
             want = self.fps() * self.speed()
             shown_fps, decoded_fps = shown / dt, decoded / dt
             ahead = self.decoder.buffered() / min(want, hz)   # 貯めてあるのは画面に出すコマ
-            # Qt の通常ウィンドウはモニターの垂直同期を知らせないので、描いたコマ数と
-            # モニターの Hz から「目に見えるコマ数」の上限を判断する
+            # 描いたコマ数とモニターの Hz から、「目に見えるコマ数」の上限を判断する
             if time.perf_counter() - self.starved_at < 1.0:
                 reason = "デコードが追いつかないため、出せる速さで全コマ表示 (スロー)"
             elif decoded_fps < want * 0.9 and ahead < 0.1:

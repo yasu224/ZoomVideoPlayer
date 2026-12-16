@@ -271,6 +271,9 @@ class Decoder:
         self.pictures.clear()
         try:
             self.shm.close()
-            self.shm.unlink()
-        except (BufferError, FileNotFoundError):
-            pass   # まだ参照が残っている場合はプロセス終了時に解放される
+        except BufferError:
+            pass   # まだ参照が残っている場合は、参照が無くなったときに解放される
+        try:
+            self.shm.unlink()      # 名前は先に消してよい (macOS は 256MB が残らないよう、close できなくても消す)
+        except FileNotFoundError:
+            pass

@@ -260,6 +260,21 @@ class DecoderProcessTest(unittest.TestCase):
         finally:
             dec.close()
 
+    def test_open_failure_is_reported(self):
+        """デコード用のプロセスで動画を開けないときは、再生の命令にエラーとして返す (黙って終わらない)。"""
+        from player_core import END_OF_FILE
+        dec = Decoder(make_video(Fraction(120), 300) + ".missing", "yuv420p", 320, 180)
+        try:
+            dec.play(0, 120.0)
+            deadline = time.perf_counter() + 20
+            while (item := dec.poll()) is None and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertIsNotNone(item)
+            self.assertEqual(item[0], END_OF_FILE)
+            self.assertIn("デコードを始められません", item[1])
+        finally:
+            dec.close()
+
     def test_loop_wraps_inside_decoder(self):
         """ループはデコード側で折り返す: B までのコマ → 折り返しの印 → A からのコマ、の順に届く。"""
         path = make_video(Fraction(120), 300)

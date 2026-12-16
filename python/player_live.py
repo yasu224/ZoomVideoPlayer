@@ -7,7 +7,6 @@
 - カメラ: FFmpeg (macOS は AVFoundation、Windows は DirectShow) から NV12 で受け取る (別プロセス: player_capture)
 どちらも画面 (GPU) がそのまま読める形式で、録画 (HEVC) にもそのまま渡せる。
 """
-import collections
 import ctypes
 import os
 import queue
@@ -179,7 +178,7 @@ class SdiInput:
             return self.error
         if not self.signal:
             return "信号なし"
-        return f"{self.mode_name}"
+        return self.mode_name
 
     def frame_rate(self):
         """録画に使う fps (分数)。"""
@@ -219,7 +218,7 @@ class CameraInput:
     def open(self):
         import multiprocessing as mp
         ctx = mp.get_context("spawn")
-        self._state = ctx.Array("d", [-1, 0, -1, 0, 0, 0, 0, 0, 0][:capture.STATE_SIZE])
+        self._state = ctx.Array("d", capture.initial_state())
         self._messages = ctx.Queue()
         self._stop = ctx.Event()
         self._proc = ctx.Process(target=capture.camera_worker, daemon=True,
@@ -389,10 +388,15 @@ PRORES_ENCODERS = [("prores_videotoolbox", None, {"profile": "hq", "allow_sw": "
                    ("prores_ks", "yuv422p10le", {"profile": "hq", "vendor": "apl0"})]
 
 
+# 表に無い入力の形式 (Windows の dshow のカメラは gpu_format で yuv420p / yuvj420p / yuvj422p などになる) は
+# 入力のまま libx264 に渡す (nv12 の表を使うと毎コマ CPU で nv12 に変換し、4:2:2 は 4:2:0 に落ちていた)
+OTHER_ENCODERS = [("libx264", None, {"preset": "ultrafast"})]
+
+
 def encoder_candidates(fmt, kind="auto"):
     """この PC で使える書き出し方式の候補 (上から試す)。"""
     import av
-    table = PRORES_ENCODERS if kind == "prores" else ENCODERS.get(fmt, ENCODERS["nv12"])
+    table = PRORES_ENCODERS if kind == "prores" else ENCODERS.get(fmt, OTHER_ENCODERS)
     return [c for c in table if c[0] in av.codecs_available]
 
 
@@ -433,9 +437,8 @@ class Recorder:
         self.written = 0
         self.dropped = 0
         self.error = None
+        self.unfinished = False       # 止めるときに、時間内に書き終わらなかった (ファイルが壊れているかもしれない)
         self.started_at = time.perf_counter()
-        # 写しに使うバッファの使い回し (4K 10bit では 1 コマ 16MB あり、毎コマ確保すると遅いため)
-        self._free = collections.deque()
         frames = min(float(rate) * self.QUEUE_SECONDS, self.QUEUE_BYTES / frame_size(fmt, width, height)[0])
         self._queue = queue.Queue(maxsize=max(4, int(frames)))
         self._thread = threading.Thread(target=self._run, name="recorder", daemon=True)
@@ -468,31 +471,27 @@ class Recorder:
         self.container, self.stream, self.codec, self.pix = container, stream, codec, pix
 
     def push(self, picture):
-        """表示した入力のコマを渡す (写しを取って、すぐ戻る)。"""
-        if (picture.fmt, picture.w, picture.h) != (self.fmt, self.width, self.height):
+        """表示した入力のコマを渡す (書き出し方式に渡すフレームへ直接写して、すぐ戻る)。"""
+        import av
+        if (picture.fmt, picture.w, picture.h) != (self.fmt, self.width, self.height) or self.error:
             self.dropped += 1
             return
+        if self._queue.full():           # 写す前に確かめる (4K では 1 回の写しが 33MB あるので無駄にしない)
+            self.dropped += 1
+            return
+        frame = av.VideoFrame(self.width, self.height, self.fmt)
+        fill_frame(frame, picture.data, self.fmt, self.width, self.height)
         try:
-            buf = self._free.pop()
-        except IndexError:
-            buf = np.empty_like(picture.data)
-        np.copyto(buf, picture.data)
-        try:
-            self._queue.put_nowait(buf)
+            self._queue.put_nowait(frame)
         except queue.Full:
-            self._free.append(buf)
             self.dropped += 1
 
     def _run(self):
-        import av
         try:
             while True:
-                data = self._queue.get()
-                if data is None:
+                frame = self._queue.get()
+                if frame is None:
                     break
-                frame = av.VideoFrame(self.width, self.height, self.fmt)
-                fill_frame(frame, data, self.fmt, self.width, self.height)
-                self._free.append(data)          # 写し終えたので次のコマに使い回す
                 if self.pix != self.fmt:
                     frame = frame.reformat(format=self.pix)
                 frame.pts = self.written
@@ -503,13 +502,30 @@ class Recorder:
                 self.container.mux(packet)
         except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
+            self._drain()                    # 止めるときの put(None) が、満杯の待ち行列で止まらないように
         finally:
-            self.container.close()
+            try:
+                self.container.close()       # 最後の書き込み (MOV / MP4 の目次) に失敗したら、壊れたファイル
+            except Exception as e:
+                self.error = self.error or f"ファイルを閉じられません: {type(e).__name__}: {e}"
+
+    def _drain(self):
+        """待ち行列に残っているコマを捨てる (書き出しに失敗したとき)。"""
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                return
 
     def elapsed(self):
         return time.perf_counter() - self.started_at
 
-    def stop(self):
-        """残りを書き出して閉じる。"""
-        self._queue.put(None)
-        self._thread.join(timeout=30)
+    def stop(self, timeout=30):
+        """残りを書き出して閉じる。timeout 秒で終わらなければ unfinished を立てる。"""
+        if self._thread.is_alive():
+            try:
+                self._queue.put(None, timeout=timeout)
+            except queue.Full:                # 書き出しのスレッドが止まっている
+                pass
+        self._thread.join(timeout=timeout)
+        self.unfinished = self._thread.is_alive()

@@ -24,7 +24,14 @@ FPS_SKIP, FPS_FRAMES = 10, 60   # fps をコマの時刻から求めるとき: �
 
 # 共有の数値 (state) の並び
 S_LATEST, S_LATEST_NO, S_HELD, S_FRAMES, S_DROPPED, S_LAST_AT, S_LATEST_T, S_FPS, S_SERIAL = range(9)
-STATE_SIZE = 9
+STATE_SIZE = S_SERIAL + 1
+
+
+def initial_state():
+    """共有の数値の初期値。最新・表示中のバッファは無し (-1)、ほかは 0。"""
+    state = [0.0] * STATE_SIZE
+    state[S_LATEST] = state[S_HELD] = -1
+    return state
 
 
 def camera_format():
@@ -38,7 +45,6 @@ def ffmpeg_log(url, fmt, options):
     import av.logging
     level = av.logging.get_level()
     av.logging.set_level(av.logging.INFO)
-    lines = []
     try:
         with av.logging.Capture(True) as captured:
             try:
@@ -399,7 +405,9 @@ def open_camera(index, name, mode=None):
     if isinstance(index, str):
         return av.open(index)
     fmt = camera_format()
-    options = {"pixel_format": "nv12"} if fmt == "avfoundation" else {}
+    # Windows (dshow) は受け取りのバッファの既定が 3MB ほどで、1080p60 の YUYV (1 コマ 4MB) が入りきらず
+    # 「real-time buffer full」でコマを落とすので大きくする
+    options = {"pixel_format": "nv12"} if fmt == "avfoundation" else {"rtbufsize": "256M"}
     mode = mode or best_mode(camera_modes(index, name))
     lib = avcam_library() if fmt == "avfoundation" else None
     if lib is not None and mode and lib.zvp_cam_exists(name.encode("utf-8")):    # 見つからなければ FFmpeg で
