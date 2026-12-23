@@ -8,6 +8,7 @@
 """
 import io
 import os
+import secrets
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
@@ -28,6 +29,12 @@ def remove_file(path):
         os.remove(path)
     except OSError:
         pass
+
+
+def part_path(path):
+    """path と同じフォルダーの、書き終わるまで使う別の名前。拡張子は同じ (FFmpeg が入れ物を拡張子から選ぶ)。"""
+    return os.path.join(os.path.dirname(path),
+                        f"ZoomVideoPlayer_writing_{secrets.token_hex(4)}{os.path.splitext(path)[1]}")
 
 
 def same_file(a, b):
@@ -82,15 +89,18 @@ def encoder_candidates(kind, fmt=None, realtime=False, ten_bit=False):
 # 推測する (720 行より小さいと BT.601 とみなすことが多い) ので、拡大して小さく切り出した動画の色が変わって見える
 BT709 = {"color_range": 1, "colorspace": 1, "color_primaries": 1, "color_trc": 1}
 BT601 = {"color_range": 1, "colorspace": 6, "color_primaries": 6, "color_trc": 6}
+BT2020 = {"color_range": 1, "colorspace": 9, "color_primaries": 9, "color_trc": 2}     # 明るさの曲線は何通りもあるので決めない
 
 
 def open_encoder(path, codec, pix, options, width, height, rate, color=BT709):
-    """path に codec で書き出す (入れ物, ストリーム) を開く。開けなければ例外 (作りかけのファイルは消す)。
+    """path に codec で書き出す (入れ物, ストリーム) を開く。開けなければ例外 (作りかけのファイルは消す。
+    ただし、前からあったファイルは消さない)。
 
     options に "crf" があるソフトの書き出しと ProRes (画質の段階で量が決まる) 以外は、画素数と fps に比べた量
     (1080p 60fps で 60 Mbps ほど) にする。color は書いた動画に付ける色の情報 (値は変換しない)。
     """
     import av
+    existed = os.path.exists(path)               # FFmpeg がファイルを作る (空にする) のは、書き始めるとき
     container = av.open(path, "w")
     try:
         stream = container.add_stream(codec, rate=rate)
@@ -108,7 +118,8 @@ def open_encoder(path, codec, pix, options, width, height, rate, color=BT709):
         stream.codec_context.open()              # ここで開けるか確かめる (VideoToolbox の ProRes など)
     except Exception:
         container.close()
-        remove_file(path)
+        if not existed:
+            remove_file(path)
         raise
     return container, stream
 

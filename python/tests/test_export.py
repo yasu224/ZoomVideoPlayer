@@ -174,8 +174,8 @@ class ExporterTest(unittest.TestCase):
                     try:
                         frame = v.next().reformat(format="yuv422p10le")
                         got = [np.frombuffer(p, np.uint16)[8] / 4 for p in frame.planes]
-                        self.assertEqual(v.bt709, kind != "hqx")
-                        rgb = to_rgb(got, v.bt709, v.full_range)
+                        self.assertEqual(v.matrix, "bt601" if kind == "hqx" else "bt709")
+                        rgb = to_rgb(got, v.matrix == "bt709", v.full_range)
                     finally:
                         v.close()
                     self.assertLess(np.abs(np.subtract(rgb, want)).max(), 5)

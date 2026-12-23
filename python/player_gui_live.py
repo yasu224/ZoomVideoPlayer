@@ -6,7 +6,7 @@ MainWindow がこのクラスを受け継ぐ。再生の流れ (on_swapped / on_
 import os
 import time
 
-from PySide6.QtCore import QCameraPermission, QSettings, QStandardPaths, Qt
+from PySide6.QtCore import QCameraPermission, QSettings, QStandardPaths, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 import player_capture as capture
@@ -202,7 +202,7 @@ class LiveMixin:
         self.set_wb(None)
         # カメラ (macOS が渡す NV12) も SDI も、BT.709 の限定範囲 (16〜235)。前に開いた動画の設定を残さない
         # (yuvj で届く Windows の MJPEG カメラは、届いたコマを見て live_tick で全範囲に切り替える)
-        self.set_view_color(True, False)
+        self.set_view_color("bt709", False)
         self.camera_wb = None
         if source.device.kind == "camera":
             self.fill_camera_modes(source.device)
@@ -242,7 +242,7 @@ class LiveMixin:
         if self.src and self.cur_frame is not None:
             fmt_fps, _ = _fmt()
             self.name_label.setText(f"{self.path}   {self.src.width}×{self.src.height}  {fmt_fps(self.src.fps)} fps")
-            self.set_view_color(self.src.bt709, self.src.full_range)
+            self.set_view_color(self.src.matrix, self.src.full_range)
             self.view.set_picture(self.cur_frame)
         else:
             self.name_label.setText("")
@@ -258,7 +258,7 @@ class LiveMixin:
                 # MJPEG の USB カメラは yuvj (0〜255 の全範囲) で届く。限定範囲として描くと黒が沈んで暗くなる
                 full_range = picture.fmt.startswith("yuvj")
                 if full_range != getattr(self.view, "full_range", full_range):
-                    self.set_view_color(True, full_range)
+                    self.set_view_color("bt709", full_range)
                     self.set_wb(None)                # 範囲が変わると自動WB の求め方も変わるので測り直す
                 self.view.set_picture(picture)
                 if self.wb_check.isChecked():
@@ -332,6 +332,11 @@ class LiveMixin:
         settings.setValue("live/record_dir", os.path.dirname(path))
         return path, player_live.record_choice(chosen)[1]
 
+    def recording_failed(self):
+        """録画が途中で失敗していたら、止めて理由を出す (update_stats から、後で呼ばれる)。"""
+        if self.recorder and self.recorder.error:
+            self.stop_recording()
+
     def stop_recording(self):
         recorder, self.recorder = self.recorder, None
         self.rec_btn.setText("● 録画")
@@ -346,7 +351,7 @@ class LiveMixin:
             QMessageBox.warning(self, "録画", f"30 秒待っても書き出しが終わりませんでした。ファイルが壊れているかもしれません。"
                                 f"\n{recorder.path}\n{note}")
         elif recorder.error:
-            QMessageBox.warning(self, "録画", f"録画中に問題がありました。\n{recorder.error}\n{note}")
+            QMessageBox.warning(self, "録画", f"録画中に問題があり、録画を止めました。\n{recorder.error}\n{recorder.path}\n{note}")
         else:
             QMessageBox.information(self, "録画", f"{recorder.path}\n{note}")
 
@@ -360,9 +365,9 @@ class LiveMixin:
         self.set_wb(None)
         self.view.update()
 
-    def set_view_color(self, bt709, full_range):
+    def set_view_color(self, matrix, full_range):
         if isinstance(self.view, GpuWindow):          # CPU 描画は色の変換を PyAV に任せている
-            self.view.set_color(bt709, full_range)
+            self.view.set_color(matrix, full_range)
 
     def set_wb(self, wb):
         self.wb_at = 0.0
@@ -384,7 +389,7 @@ class LiveMixin:
             return
         self.wb_at = now
         samples = yuv_samples(picture.fmt, picture.w, picture.h, picture.data)
-        target = white_balance(samples, self.view.bt709, self.view.full_range, YUV_FORMATS[picture.fmt][3])
+        target = white_balance(samples, self.view.matrix, self.view.full_range, YUV_FORMATS[picture.fmt][3])
         if target is None:              # 明るさの幅が狭すぎて求められない (信号なしの黒など): 今のまま
             return
         old = self.view.wb or target
@@ -394,6 +399,8 @@ class LiveMixin:
     def live_stats(self, shown_fps):
         """入力を表示している間の、右上の統計。"""
         source = self.live
+        if self.recorder and self.recorder.error:     # 空き容量が無いなど: 録画中のように見せ続けず、すぐ知らせる
+            QTimer.singleShot(0, self.recording_failed)
         received, _ = source.stats()
         got, self.live_received = received - self.live_received, received
         hz = self.hz = self.refresh_rate()

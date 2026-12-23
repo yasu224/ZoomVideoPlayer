@@ -32,10 +32,13 @@ def main():
             return super().event(e)
 
     from player_brand import app_icon
+    from player_errors import ErrorReporter
     from player_os import set_app_id
     set_app_id("MARY.ZoomVideoPlayer")
     app = App(sys.argv)
     app.setApplicationName("Zoom Video Player")
+    app.errors = ErrorReporter()          # 受け取られなかった例外を記録して知らせる
+    app.errors.install()
     app.setWindowIcon(app_icon())
     win = MainWindow()
     app.window = win

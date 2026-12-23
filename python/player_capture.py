@@ -15,8 +15,8 @@ import time
 from fractions import Fraction
 
 from player_os import IS_MAC, IS_WIN, ObjC, bundled_file
-from player_core import (attach_shared_memory, even_size, exit_with_parent, frame_size, gpu_format, unlink_shared_memory,
-                         write_frame)
+from player_core import (attach_shared_memory, even_size, exit_with_parent, frame_size, gpu_format,
+                         unlink_shared_memory, write_frame)
 
 BUFFERS = 4           # バッファの数 (表示中・最新・書き込み中 + 予備)
 WAIT_SECONDS = 0.002  # コマがまだ届いていないときに待つ時間
@@ -534,7 +534,7 @@ class CameraCapture:
         st = self.state
         with st.get_lock():
             st[S_FRAMES] += 1
-            st[S_LAST_AT] = time.time()
+            st[S_LAST_AT] = time.monotonic()      # 時計を直しても狂わない (プロセスをまたいで比べられる)
             busy = (int(st[S_HELD]), int(st[S_LATEST]))       # 表示中と最新には書かない
             idx = next((i for i in range(BUFFERS) if i not in busy), -1)
             if idx < 0:
@@ -543,7 +543,7 @@ class CameraCapture:
         if hasattr(frame, "write_into"):            # AVFoundation のコマは、共有メモリへ直接写す
             frame.write_into(self.views[idx], w, h)
         else:
-            write_frame(self.views[idx], frame, fmt, w, h)
+            write_frame(self.views[idx], frame, fmt, w, h, matrix="bt709")    # 入力は画面でも BT.709 とみなす
         with st.get_lock():
             st[S_LATEST] = idx
             st[S_LATEST_NO] = st[S_FRAMES]

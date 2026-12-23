@@ -14,13 +14,24 @@ from fractions import Fraction
 
 import av
 
-from player_os import IS_WIN
-
 
 def unmarked_is_bt709(height):
     """色の規格の印が無い動画を BT.709 とみなすか (720 行以上なら BT.709、小さければ BT.601)。
     印を付けられない HQX の AVI を書くときも、これに合わせて変換する。"""
     return height >= 720
+
+
+def is_rgb(fmt):
+    """RGB の形式か (av.VideoFormat)。パレットの形式 (pal8) も中身は RGB。"""
+    return fmt.is_rgb or fmt.name == "pal8"
+
+
+def yuv_matrix_name(colorspace, height):
+    """YUV と RGB の変換式の名前 ("bt709" / "bt601" / "bt2020")。colorspace は動画の印 (FFmpeg の番号)。
+    印が無ければ (0: RGB、2: 書いていない) 大きさから決める。"""
+    if colorspace in (0, 2):
+        return "bt709" if unmarked_is_bt709(height) else "bt601"
+    return {1: "bt709", 7: "bt709", 9: "bt2020", 10: "bt2020"}.get(colorspace, "bt601")   # 7 (SMPTE 240M) は BT.709 に近い
 
 
 class VideoSource:
@@ -59,12 +70,12 @@ class VideoSource:
         self.bad_packets = 0     # 壊れていて読み飛ばしたパケットの数
         self.width = self.stream.codec_context.width
         self.height = self.stream.codec_context.height
-        # YUV → RGB の変換式 (GPU 描画用)。不明なときは HD 以上を BT.709 とみなす
         cc = self.stream.codec_context
-        colorspace = getattr(cc, "colorspace", 2) or 2
-        self.bt709 = colorspace == 1 or (colorspace == 2 and unmarked_is_bt709(self.height))
         self.pix_fmt = cc.pix_fmt or "yuv420p"   # デコード結果の形式 (例: yuv422p10le)
-        self.full_range = getattr(cc, "color_range", 1) == 2 or self.pix_fmt.startswith("yuvj")
+        # YUV → RGB の変換式と範囲 (GPU 描画用)。RGB の動画は、write_frame がこの式と映像範囲の YUV にする
+        self.rgb = is_rgb(av.VideoFormat(self.pix_fmt))
+        self.matrix = yuv_matrix_name(2 if self.rgb else int(getattr(cc, "colorspace", 2)), self.height)
+        self.full_range = not self.rgb and (getattr(cc, "color_range", 1) == 2 or self.pix_fmt.startswith("yuvj"))
         self._frames = None
         self.last_t = None   # 直前に next() で返したフレームの時刻
 
@@ -397,18 +408,26 @@ def yuv_planes(data, fmt, width, height):
     return [y >> shift, uv[:, 0::2] >> shift, uv[:, 1::2] >> shift]
 
 
-def write_frame(dst, frame, fmt, width, height):
-    """デコードしたフレームを dst (frame_size の形) へ書き込む。"""
+def write_frame(dst, frame, fmt, width, height, matrix=None):
+    """デコードしたフレームを dst (frame_size の形) へ書き込む。matrix は、RGB のフレームを YUV にする変換式の名前
+    (画面が YUV から戻すときと同じもの。None なら動画の大きさで決まるもの = VideoSource.matrix)。"""
     import numpy as np
 
     if fmt == "bgra":
-        np.copyto(dst, frame.to_ndarray(format=fmt, width=width, height=height))
+        # 印の無い動画は、任せると大きさによらず BT.601 とみなされる
+        source = {"src_colorspace": "ITU709"} if (not is_rgb(frame.format) and int(frame.colorspace) in (0, 2)
+                                                   and unmarked_is_bt709(frame.height)) else {}
+        np.copyto(dst, frame.to_ndarray(format=fmt, width=width, height=height, **source))
         return
     # 形式が違うときだけ変換する (遅い道)。アルファ付き (WITH_ALPHA) は変換せず、下の zip で先頭の
     # Y・U・V の 3 枚だけを写す (アルファのプレーンは読まない)
     name = frame.format.name
     if (name != fmt and WITH_ALPHA.get(name) != fmt) or frame.width < width or frame.height < height:
-        frame = frame.reformat(format=fmt, width=width, height=height)
+        target = {}
+        if is_rgb(frame.format):           # 任せると、いつも BT.601 で変換される
+            name = matrix or yuv_matrix_name(2, frame.height)
+            target = {"dst_colorspace": "ITU709" if name == "bt709" else "ITU601", "dst_color_range": "MPEG"}
+        frame = frame.reformat(format=fmt, width=width, height=height, **target)
     bps = YUV_FORMATS[fmt][2]
     offset = 0
     # 各プレーンは行末に詰め物があるので、見える幅だけを詰めて写す
@@ -457,55 +476,17 @@ def attach_shared_memory(name=None, create_size=0):
     """共有メモリを、後始末の登録をせずに開く (create_size を渡すと作る)。片付けは呼んだ側が自分で行う。
 
     画面側が作った共有メモリを子プロセスが開くとき (name)、子プロセスが作って画面側と受け渡すとき
-    (create_size、カメラの入力) に使う。
-    macOS / Linux では、開いただけの子プロセスも後始末の対象として登録され、終了時に
-    「片付け忘れ」の警告が出たり、先に消されたりする。その登録をしないようにする。
-    子プロセスは画面側と同じ後始末係 (resource_tracker) を共有しているので、開いたあとで
-    登録を外すと画面側の登録まで消え、画面側が片付けるときに KeyError が出る。
-    そのため、開くときに登録そのものをしない (Python 3.13 の track=False と同じ)。
+    (create_size、カメラの入力) に使う。登録すると (macOS)、開いただけの子プロセスが終わるときにも
+    「片付け忘れ」とみなされて警告が出たり、先に消されたりする。
     """
-    import sys
     from multiprocessing import shared_memory
-
-    def open_shm(**extra):
-        if create_size:
-            return shared_memory.SharedMemory(create=True, size=create_size, **extra)
-        return shared_memory.SharedMemory(name=name, **extra)
-
-    if IS_WIN:                             # Windows は後始末の登録をしない (OS が片付ける)
-        return open_shm()
-    if sys.version_info >= (3, 13):
-        return open_shm(track=False)
-    from multiprocessing import resource_tracker
-    register = resource_tracker.register
-
-    def register_except_shm(res_name, rtype):
-        if rtype != "shared_memory":
-            register(res_name, rtype)
-
-    resource_tracker.register = register_except_shm
-    try:
-        return open_shm()
-    finally:
-        resource_tracker.register = register
+    return shared_memory.SharedMemory(name=name, create=create_size > 0, size=create_size, track=False)
 
 
 def unlink_shared_memory(shm):
-    """attach_shared_memory で作った (後始末の登録をしていない) 共有メモリを消す。
-
-    標準の unlink() は後始末の登録も外そうとするので、登録していないものに使うと KeyError の警告が出る
-    (Python 3.13 以降は track=False で開いたことを覚えているので、標準のものでよい)。
-    もう消えていれば何もしない。
-    """
-    import sys
-    if IS_WIN:                             # Windows は、すべて閉じれば OS が消す
-        return
+    """共有メモリを消す。もう消えていれば何もしない (Windows では、すべて閉じれば OS が消す)。"""
     try:
-        if sys.version_info >= (3, 13):
-            shm.unlink()
-        else:
-            import _posixshmem
-            _posixshmem.shm_unlink(shm._name)
+        shm.unlink()
     except FileNotFoundError:
         pass
 

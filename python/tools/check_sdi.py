@@ -104,7 +104,7 @@ def expected_packed(pic, ten_bit, row_bytes):
     u = np.repeat(np.repeat(u, 1 << sx, axis=1), 1 << sy, axis=0)
     v = np.repeat(np.repeat(v, 1 << sx, axis=1), 1 << sy, axis=0)
     top = (1 << bits) - 1
-    m, offset = yuv_matrix(True, False, bits)
+    m, offset = yuv_matrix("bt709", False, bits)
     cols = m.astype(np.float64).reshape(3, 3)
     yuv = np.stack([y / top - offset[0], u / top - offset[1], v / top - offset[2]], -1)
     rgb = yuv @ cols                  # = Y * 列0 + U * 列1 + V * 列2
@@ -136,7 +136,7 @@ def main():
              ("yuv422p16le", 1920, 1080, True), ("yuv444p16le", 1280, 720, False)]   # HQX と同じ 16bit
     for n, (fmt, pw, ph, ten_bit) in enumerate(cases):
         pic = random_picture(fmt, pw, ph, n + 1)
-        view.set_color(True, False)
+        view.set_color("bt709", False)
         view.set_picture(pic)
         fake = FakeOutput(pw, ph, ten_bit)
         view.set_sdi(fake)

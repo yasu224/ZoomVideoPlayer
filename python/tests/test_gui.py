@@ -279,12 +279,49 @@ class GuiTest(unittest.TestCase):
             self.assertIsInstance(w.view, player_gui.GpuWindow)
             w.load(self.path)
             w.seek_paused(77 / 120)
-            w.view.fail("test")
+            gpu_view = w.view
+            gpu_view.fail("test")
             wait(0.2)
             self.assertIsInstance(w.view, CpuView)
             self.assertEqual(shown_index(w), 77)
+            gpu_view.set_sdi(None)              # 遅れて届くタイマーなどが、消えた GPU 描画の部品に触らない
+            gpu_view.render_soon()
         finally:
             w.close()
+
+
+class OverlayImagesTest(unittest.TestCase):
+    """GPU 描画で画像に重ねるもの: 小さな画像に分け、中身が変わったものだけ描き直す。"""
+
+    def test_only_changed_parts_are_redrawn(self):
+        import numpy as np
+        from PySide6.QtCore import QRectF, QSize
+        from player_frames import Picture
+        from player_view import GpuWindow
+        v = GpuWindow()
+        v.resize(1000, 600)
+        size = QSize(1250, 750)                     # 125% の画面
+        self.assertEqual([p[0] for p in v.overlay_images(None, size, False)], ["placeholder"])
+        v.set_picture(Picture(0.0, "nv12", 320, 180, np.zeros((270, 320), np.uint8)))
+        v.stats_text = "60 fps"
+        v.reset()
+        v.zoom_center(4.0)
+
+        def images():
+            return {name: (image.cacheKey(), image.width() * image.height())
+                    for name, image, *_ in v.overlay_images(v.minimap_rect(), size, True)}
+        first = images()
+        self.assertEqual(set(first), {"zoom", "stats", "mini"})
+        self.assertEqual(images(), first)           # 変わらなければ同じ画像のまま
+        v.tx -= 40
+        v.clamp()
+        panned = images()
+        self.assertEqual({n for n in first if first[n] != panned[n]}, {"mini"})
+        self.assertLess(panned["mini"][1], 1250 * 750 / 10)
+        v.sel = QRectF(-50, -50, 5000, 5000)        # 画面からはみ出した選択枠は、画面の大きさまで
+        self.assertEqual(images()["sel"][1], 1250 * 750)
+        v.sel = QRectF(2000, 2000, 10, 10)          # 全部が画面の外なら描かない
+        self.assertNotIn("sel", images())
 
 
 if __name__ == "__main__":

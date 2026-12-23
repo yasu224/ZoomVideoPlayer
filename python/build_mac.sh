@@ -3,9 +3,7 @@
 # 使い方: ターミナルでこのフォルダへ移動して  bash build_mac.sh
 set -e
 cd "$(dirname "$0")"
-if [ ! -x .venv/bin/python ]; then
-  python3 -m venv .venv
-fi
+bash setup_venv.sh
 .venv/bin/python -m pip install -r requirements.txt pyinstaller
 # SDI 出力用のライブラリ。DeckLink SDK が見つからなければ SDI 出力なしでビルドする
 bash build_sdi_mac.sh || echo "SDI 出力なしでビルドします"

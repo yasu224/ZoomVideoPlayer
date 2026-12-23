@@ -9,6 +9,7 @@ PySide6 で画面を作り、PyAV (FFmpeg) で動画をデコードする。モ�
 - player_os.py     OS ごとの違いがある処理 (OS の判定、スレッドの優先度、裏に回ったときの遅れ、Objective-C の呼び出し)
 - player_live.py   映像入力 (カメラ・SDI 入力) と録画
 - player_gui_live.py  メインウィンドウの映像入力の部分 (LiveMixin)
+- player_errors.py 想定外のエラーの記録と知らせ
 - player_gui.py    このファイル
 
 起動は zoom_player.py から行う。
@@ -293,10 +294,8 @@ class MainWindow(LiveMixin, QMainWindow):
         self.make_view(gpu=False)
         self.root_layout.insertWidget(index, self.view_widget, 1)
         old.deleteLater()
-        if self.path:
-            t = self.cur_t
-            self.load(self.path)
-            self.seek_paused(t)
+        if self.path and not self.reload():
+            self.close_video()            # 前のコマやデコーダーは GPU 描画用の形式なので、CPU 描画では使えない
 
     # ---------- UI ----------
     def _button(self, text, slot, tip=None):
@@ -471,11 +470,9 @@ class MainWindow(LiveMixin, QMainWindow):
         self.view.update()
 
     def hw_toggled(self):
-        """HW デコードの切り替え。開いている動画を、同じ位置で開き直す。"""
+        """HW デコードの切り替え。"""
         if self.path:
-            t = self.cur_t
-            self.load(self.path)
-            self.seek_paused(t)
+            self.reload()
 
     def renderer_label(self):
         """統計の表示の、描画とデコードの仕方。"""
@@ -599,7 +596,37 @@ class MainWindow(LiveMixin, QMainWindow):
         if urls:
             self.load(urls[0].toLocalFile())
 
+    def reload(self):
+        """開いている動画を、同じ位置と A-B 区間のまま開き直す。開けたか。"""
+        t, a, b = self.cur_t, self.point_a, self.point_b
+        if not self.load(self.path):
+            return False
+        self.point_a, self.point_b = a, b
+        self.update_loop_ui()
+        self.seek_paused(t)
+        return True
+
+    def close_video(self):
+        """動画を閉じて、開く前の状態に戻す。"""
+        self.pause()
+        self.arm_timer.stop()
+        self.close_backfill()
+        self.src.close()
+        self.decoder.close()
+        self.src = self.decoder = self.path = self.cur_frame = None
+        self.cache.clear()
+        self.cur_t = 0.0
+        self.point_a = self.point_b = None
+        self.update_loop_ui()
+        self.set_enabled(False)
+        self.name_label.setText("")
+        self.time_label.setText(f"{fmt_time(0)} / {fmt_time(0)}")
+        self.setWindowTitle("Zoom Video Player")
+        self.view.picture = None
+        self.view.update()
+
     def load(self, path):
+        """動画を開く。開けたか (開けなければ知らせて、前の動画をそのまま使う)。"""
         if self.live:                 # 動画を開いたら入力の表示はやめる
             self.show_input_file()
         self.pause()
@@ -613,7 +640,27 @@ class MainWindow(LiveMixin, QMainWindow):
             if src is not None:
                 src.close()          # 閉じないと Windows ではファイルが使用中のまま残る
             QMessageBox.warning(self, "開けません", f"この動画は開けませんでした。\n{path}\n\n{e}")
-            return
+            return False
+        # 前の動画を閉じるのは、新しい動画の用意がすべてできてから (途中で失敗しても前の動画を使い続けられる)
+        if self.decoder:
+            self.decoder.stop()       # 先読みを止める (下の速さの測定の邪魔になる)
+        if self.backfill:
+            self.backfill.cancel()
+        try:
+            # GPU 描画はデコード結果の形式のまま (10bit / 4:2:2 も) 受け渡す。CPU 描画は BGRA
+            pix_fmt = gpu_format(src.pix_fmt) if self.view.pixel_format == "yuv" else "bgra"
+            frame_w, frame_h = even_size(pix_fmt, src.width, src.height)
+            picture = make_picture(first, src.frame_time(first), pix_fmt, frame_w, frame_h)
+            play_fmt, hw_decode = self.choose_decode(path, src, pix_fmt)
+            decoder = Decoder(path, play_fmt, frame_w, frame_h, hw=hw_decode)
+        except Exception as e:
+            src.close()
+            QMessageBox.warning(self, "開けません", f"この動画を再生する準備ができませんでした。\n{path}\n\n"
+                                f"{type(e).__name__}: {e}")
+            self.arm_soon()
+            self.backfill_last = None
+            self.backfill_soon.start()
+            return False
         if self.src:
             self.src.close()
         if self.decoder:
@@ -622,31 +669,67 @@ class MainWindow(LiveMixin, QMainWindow):
         self.src = src
         self.path = path
         self.cache.clear()
-        # GPU 描画はデコード結果の形式のまま (10bit / 4:2:2 も) 受け渡す。CPU 描画は BGRA
-        self.pix_fmt = gpu_format(src.pix_fmt) if self.view.pixel_format == "yuv" else "bgra"
-        self.frame_w, self.frame_h = even_size(self.pix_fmt, src.width, src.height)
-        # 再生中のデコードは、間に合えばハードウェアで行う (受け取る形式は色差を交互に並べたもの)。
-        # ただしハードウェアに余裕が少なく (HW_HEADROOM)、ソフトのほうが速ければソフトにする。
-        # 一時停止中のコマ送り・シーク (self.src, BackFiller) はソフトのまま
-        self.play_fmt, self.hw_decode = self.pix_fmt, False
-        if self.view.pixel_format == "yuv" and self.hw_check.isChecked():
-            probe = probe_hw(path, src.pix_fmt)
-            if probe and probe[1] >= src.fps * HW_FPS_MARGIN:
-                sw = probe_sw(path, self.pix_fmt) if probe[1] < src.fps * HW_HEADROOM else None
-                if sw is None or sw <= probe[1]:
-                    self.play_fmt, self.hw_decode = probe[0], True
-        self.decoder = Decoder(path, self.play_fmt, self.frame_w, self.frame_h, hw=self.hw_decode)
-        self.backfill = BackFiller(path, self.pix_fmt, self.frame_w, self.frame_h)
+        self.pix_fmt, self.frame_w, self.frame_h = pix_fmt, frame_w, frame_h
+        self.play_fmt, self.hw_decode = play_fmt, hw_decode
+        self.decoder = decoder
+        self.backfill = BackFiller(path, pix_fmt, frame_w, frame_h)
         if isinstance(self.view, GpuWindow):
-            self.view.set_color(src.bt709, src.full_range)
+            self.view.set_color(src.matrix, src.full_range)
         self.point_a = self.point_b = None
         self.fps_combo.setItemText(0, f"動画のまま ({fmt_fps(src.fps)})")
         self.name_label.setText(f"{path}   {src.width}×{src.height}  {fmt_fps(src.fps)} fps")
         self.setWindowTitle(f"Zoom Video Player - {path}")
         self.set_slider_range()
-        self.show_frame(first)
+        self.show_new_picture(picture)
         self.set_enabled(True)
         self.update_loop_ui()
+        return True
+
+    def choose_decode(self, path, src, pix_fmt):
+        """再生中のデコードの方法: (受け取る形式, ハードウェアで行うか)。
+
+        間に合えばハードウェアで行う (受け取る形式は色差を交互に並べたもの)。ただしハードウェアに余裕が少なく
+        (HW_HEADROOM)、ソフトのほうが速ければソフトにする。
+        一時停止中のコマ送り・シーク (self.src, BackFiller) はソフトのまま。
+        """
+        if self.view.pixel_format == "yuv" and self.hw_check.isChecked():
+            probe = probe_hw(path, src.pix_fmt)
+            if probe and probe[1] >= src.fps * HW_FPS_MARGIN:
+                sw = probe_sw(path, pix_fmt) if probe[1] < src.fps * HW_HEADROOM else None
+                if sw is None or sw <= probe[1]:
+                    return probe[0], True
+        return pix_fmt, False
+
+    def restart_decoder(self):
+        """落ちたデコード用プロセスを作り直す。ハードウェアデコードの異常かもしれないので、ソフトで解く。"""
+        decoder = Decoder(self.path, self.pix_fmt, self.frame_w, self.frame_h)
+        self.decoder.close()
+        self.decoder = decoder
+        self.play_fmt, self.hw_decode = self.pix_fmt, False
+
+    def decoder_died(self):
+        """再生中にデコード用プロセスが落ちた: 止めて作り直し、知らせる (そのコマから、また再生できる)。"""
+        code = self.decoder.proc.exitcode
+        self.pause()
+        text = f"再生用のデコードが突然止まりました (終了コード {code})。"
+        try:
+            self.restart_decoder()
+            text += "\n準備し直したので、もう一度再生できます。"
+        except Exception as e:
+            text += f"\n準備し直せませんでした。動画を開き直してください。\n{type(e).__name__}: {e}"
+        QMessageBox.warning(self, "デコードエラー", text)
+
+    def read_frame(self, read, quiet=False):
+        """停止中のコマの読み取り read() を行う。読めなければ (ディスクが外れたなど) 知らせて None を返す。
+        quiet なら知らせない (シークバーのドラッグ中。離したときに読み直して知らせる)。"""
+        try:
+            return read()
+        except Exception as e:
+            self.src.last_t = None           # 続きからは読めないので、次はシークから
+            if not quiet:
+                QMessageBox.warning(self, "読み取りエラー", f"動画を読み取れません。ファイルのあるディスクが外れていないか"
+                                    f"確かめて、開き直してください。\n{self.path}\n\n{e}")
+            return None
 
     # ---------- frame helpers ----------
     def fps(self):
@@ -670,7 +753,9 @@ class MainWindow(LiveMixin, QMainWindow):
 
     def show_frame(self, av_frame):
         """停止中に、画面側でデコードしたフレームを表示する (覚えておいて次からは使い回す)。"""
-        picture = self.to_picture(av_frame)
+        self.show_new_picture(self.to_picture(av_frame))
+
+    def show_new_picture(self, picture):
         self.cache.put(self.frame_index(picture.t), picture)
         self.show_picture(picture)
 
@@ -710,7 +795,7 @@ class MainWindow(LiveMixin, QMainWindow):
         cached = self.cache.get(self.frame_index(t))
         if cached is not None:
             return self.show_picture(cached)
-        frame = self.src.frame_at(t, self.fps())
+        frame = self.read_frame(lambda: self.src.frame_at(t, self.fps()))
         if frame is not None:
             self.show_frame(frame)
 
@@ -724,7 +809,7 @@ class MainWindow(LiveMixin, QMainWindow):
             return self.show_picture(cached)
         # 1 コマ進むだけなら、デコーダの続きを読む方が速い
         if n == 1 and self.src.last_t is not None and abs(self.src.last_t - self.cur_t) < 0.25 / self.fps():
-            frame = self.src.next()
+            frame = self.read_frame(self.src.next)
             if frame is not None:
                 self.show_frame(frame)
             return
@@ -830,8 +915,11 @@ class MainWindow(LiveMixin, QMainWindow):
         cached = self.cache.get(value)
         if cached is not None:
             return self.show_picture(cached)
-        self.src.seek(value / self.fps())
-        frame = self.src.next()
+
+        def read():
+            self.src.seek(value / self.fps())
+            return self.src.next()
+        frame = self.read_frame(read, quiet=True)
         if frame is not None:
             self.show_picture(self.to_picture(frame))
 
@@ -872,6 +960,12 @@ class MainWindow(LiveMixin, QMainWindow):
         self.backfill_soon.stop()
         if self.backfill:
             self.backfill.cancel()      # 再生中はデコードプロセスに CPU を譲る
+        if not self.decoder.alive():    # 停止中 (先読みなど) に落ちていた
+            try:
+                self.restart_decoder()
+            except Exception as e:
+                QMessageBox.warning(self, "デコードエラー", f"再生を始められません。\n{type(e).__name__}: {e}")
+                return
         self.playing = True
         self.play_btn.setText("一時停止")
         self.pending = None
@@ -1096,6 +1190,9 @@ class MainWindow(LiveMixin, QMainWindow):
             if self.pending is None:
                 self.pending = self.ahead.popleft() if self.ahead else self.decoder.poll()
                 if self.pending is None:
+                    # 届いていたコマを出し切って、プロセスも落ちている (そのままだと映像が止まったままになる)
+                    if latest is None and not self.decoder.alive():
+                        return self.decoder_died()
                     break
             slot, t = self.pending
             if slot == END_OF_FILE:
@@ -1362,7 +1459,10 @@ class MainWindow(LiveMixin, QMainWindow):
                 return
             note = f"{exporter.done} コマを書き出しました ({exporter.codec}, {sizes[index][0]}×{sizes[index][1]})"
             if exporter.error:
-                QMessageBox.warning(self, "書き出し", f"書き出し中に問題がありました。\n{exporter.error}\n{note}")
+                QMessageBox.warning(self, "書き出し", f"書き出せませんでした。\n{exporter.error}")
+            elif exporter.warning:
+                QMessageBox.warning(self, "書き出し", f"書き出しましたが、元の動画に問題がありました。\n{exporter.warning}"
+                                    f"\n\n{path}\n{note}")
             else:
                 QMessageBox.information(self, "書き出し", f"{path}\n{note}")
         timer.timeout.connect(poll)

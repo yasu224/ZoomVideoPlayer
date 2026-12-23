@@ -6,7 +6,7 @@ import numpy as np
 from player_core import SEMI, YUV_FORMATS, plane_sizes, texture_scale
 from player_sdi import SEQUENCE, view_transform
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, QRectF, QSize, QSizeF, Qt, QTimer
-from PySide6.QtGui import (QColor, QImage, QPainter, QPen, QRhi, QRhiBuffer, QRhiColorAttachment,
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QRhi, QRhiBuffer, QRhiColorAttachment,
                            QRhiDepthStencilClearValue, QRhiDriverInfo, QRhiGraphicsPipeline, QRhiReadbackDescription,
                            QRhiReadbackResult, QRhiSampler, QRhiShaderResourceBinding, QRhiShaderStage, QRhiTexture,
                            QRhiTextureRenderTargetDescription, QRhiTextureSubresourceUploadDescription,
@@ -220,46 +220,64 @@ class ViewBase:
         p.drawText(QRectF(area.left(), logo.bottom() + logo_h * 0.6, area.width(), area.height()),
                    Qt.AlignHCenter | Qt.AlignTop, self.placeholder)
 
-    def draw_overlays(self, p, mini):
-        """選択枠・倍率・統計・ミニマップの枠と影 (ミニマップの絵は各ビューが先に描く)。"""
+    def overlay_parts(self, mini, fm):
+        """画像に重ねるもの (選択枠・倍率・統計・ミニマップの枠と影) を、重ねる順に
+        [(名前, 描く範囲, 中身を表す値, 描く関数)] で返す。GPU 描画は範囲ごとに小さな画像にし、範囲と値が
+        変わったものだけを描き直して送る。fm は文字の大きさ (QFontMetrics)。
+        ミニマップの絵は各ビューが先に描く。"""
+        parts = []
         if self.sel is not None:
-            p.setPen(QPen(QColor("#4da3ff"), 1, Qt.DashLine))
-            p.setBrush(QColor(77, 163, 255, 38))
-            p.drawRect(self.sel)
-
-        self._badge(p, f"{self.zoom_level():.2f}x", left=True)
+            sel = QRectF(self.sel)
+            parts.append(("sel", sel.adjusted(-1, -1, 1, 1), sel.getRect(), lambda p: self._draw_selection(p, sel)))
+        zoom = f"{self.zoom_level():.2f}x"
+        parts.append(self._badge("zoom", fm, zoom, left=True))
         if self.stats_text:
-            self._badge(p, self.stats_text, left=False, warn=self.stats_warn)
-
+            parts.append(self._badge("stats", fm, self.stats_text, left=False, warn=self.stats_warn))
         if mini:
-            iw, ih = self.picture.w, self.picture.h
-            k = mini.width() / iw
-            vis = QRectF(max(0.0, -self.tx / self.s) * k, max(0.0, -self.ty / self.s) * k,
-                         min(iw, self.width() / self.s) * k, min(ih, self.height() / self.s) * k)
-            vis.translate(mini.topLeft())
-            shade = QColor(0, 0, 0, 115)
-            p.fillRect(QRectF(mini.left(), mini.top(), mini.width(), vis.top() - mini.top()), shade)
-            p.fillRect(QRectF(mini.left(), vis.bottom(), mini.width(), mini.bottom() - vis.bottom()), shade)
-            p.fillRect(QRectF(mini.left(), vis.top(), vis.left() - mini.left(), vis.height()), shade)
-            p.fillRect(QRectF(vis.right(), vis.top(), mini.right() - vis.right(), vis.height()), shade)
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor("#4da3ff"), 2))
-            p.drawRect(vis.adjusted(1, 1, -1, -1))
-            p.setPen(QPen(QColor("#555"), 1))
-            p.drawRect(mini)
+            vis = self._minimap_visible(mini)
+            key = tuple(round(v, 2) for v in vis.getRect())
+            parts.append(("mini", mini.adjusted(-1, -1, 1, 1), key, lambda p: self._draw_minimap(p, mini, vis)))
+        return parts
 
-    def _badge(self, p, text, left, warn=False):
-        fm = p.fontMetrics()
+    def _draw_selection(self, p, sel):
+        p.setPen(QPen(QColor("#4da3ff"), 1, Qt.DashLine))
+        p.setBrush(QColor(77, 163, 255, 38))
+        p.drawRect(sel)
+
+    def _minimap_visible(self, mini):
+        """ミニマップの上で、いま画面に見えている範囲。"""
+        iw, ih = self.picture.w, self.picture.h
+        k = mini.width() / iw
+        vis = QRectF(max(0.0, -self.tx / self.s) * k, max(0.0, -self.ty / self.s) * k,
+                     min(iw, self.width() / self.s) * k, min(ih, self.height() / self.s) * k)
+        return vis.translated(mini.topLeft())
+
+    def _draw_minimap(self, p, mini, vis):
+        shade = QColor(0, 0, 0, 115)
+        p.fillRect(QRectF(mini.left(), mini.top(), mini.width(), vis.top() - mini.top()), shade)
+        p.fillRect(QRectF(mini.left(), vis.bottom(), mini.width(), mini.bottom() - vis.bottom()), shade)
+        p.fillRect(QRectF(mini.left(), vis.top(), vis.left() - mini.left(), vis.height()), shade)
+        p.fillRect(QRectF(vis.right(), vis.top(), mini.right() - vis.right(), vis.height()), shade)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor("#4da3ff"), 2))
+        p.drawRect(vis.adjusted(1, 1, -1, -1))
+        p.setPen(QPen(QColor("#555"), 1))
+        p.drawRect(mini)
+
+    def _badge(self, name, fm, text, left, warn=False):
+        """左上か右上に出す文字の、overlay_parts の 1 つ分。"""
         lines = text.split("\n")
         w = max(fm.horizontalAdvance(line) for line in lines) + 16
         h = fm.height() * len(lines) + 8
-        x = 12 if left else self.width() - w - 12
-        box = QRectF(x, 12, w, h)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 155))
-        p.drawRoundedRect(box, 4, 4)
-        p.setPen(QColor("#ffb84d") if warn else QColor("#e6e8eb"))
-        p.drawText(box.adjusted(8, 4, -8, -4), (Qt.AlignLeft if left else Qt.AlignRight) | Qt.AlignVCenter, text)
+        box = QRectF(12 if left else self.width() - w - 12, 12, w, h)
+
+        def paint(p):
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 155))
+            p.drawRoundedRect(box, 4, 4)
+            p.setPen(QColor("#ffb84d") if warn else QColor("#e6e8eb"))
+            p.drawText(box.adjusted(8, 4, -8, -4), (Qt.AlignLeft if left else Qt.AlignRight) | Qt.AlignVCenter, text)
+        return name, box, (text, warn), paint
 
 
 class CpuView(ViewBase, QWidget):
@@ -299,18 +317,22 @@ class CpuView(ViewBase, QWidget):
         mini = self.minimap_rect()
         if mini:
             p.drawImage(mini, image)
-        self.draw_overlays(p, mini)
+        for *_, paint in self.overlay_parts(mini, p.fontMetrics()):
+            paint(p)
 
 
-def yuv_matrix(bt709, full_range, bits=8):
+# YUV と RGB の変換式を決める、明るさ Y に占める R と B の割合
+LUMA_WEIGHTS = {"bt709": (0.2126, 0.0722), "bt601": (0.299, 0.114), "bt2020": (0.2627, 0.0593)}
+
+
+def yuv_matrix(name, full_range, bits=8):
     """YUV → RGB の係数 (列ごと = Y, U, V の寄与。シェーダーの mat3 と同じ列優先) とオフセット。
 
-    値は「bits ビットの最大値を 1」とした 0〜1 で受け取る (シェーダーで scale を掛けた後)。
+    name は変換式の名前 (LUMA_WEIGHTS)。値は「bits ビットの最大値を 1」とした 0〜1 で受け取る (シェーダーで scale を掛けた後)。
     """
-    if bt709:
-        cols = [(1, 1, 1), (0, -0.1873, 1.8556), (1.5748, -0.4681, 0)]
-    else:
-        cols = [(1, 1, 1), (0, -0.3441, 1.7720), (1.4020, -0.7141, 0)]
+    kr, kb = LUMA_WEIGHTS[name]
+    u, v = 2 * (1 - kb), 2 * (1 - kr)
+    cols = [(1, 1, 1), (0, -u * kb / (1 - kr - kb), u), (v, -v * kr / (1 - kr - kb), 0)]
     top = (1 << bits) - 1
     unit = 1 << (bits - 8)          # 8bit の 1 段階が何段階か (10bit なら 4)
     if full_range:
@@ -330,7 +352,7 @@ WB_WHITE = 0.9         # 明るい部分 (G の上から 1%) をここまで持�
 WB_BRIGHT = 3.0        # 明るさの倍率の上限 (暗くはしない)
 
 
-def white_balance(samples, bt709, full_range, bits=8):
+def white_balance(samples, matrix, full_range, bits=8):
     """白と黒の色の崩れと暗さを直す、R・G・B それぞれの (倍率, ずれ) を求める。補正は c' = 倍率 × c + ずれ。
 
     「どの明るさの部分も、平均すれば灰色のはず」とみなす。画素を G の明るさで段に分け、各段の平均の
@@ -339,7 +361,7 @@ def white_balance(samples, bt709, full_range, bits=8):
     露出が低く暗いカメラ向けに、明るい部分 (G の上から 1%) が WB_WHITE になるよう全体を明るくもする。
     samples は yuv_samples の (Y, Cb, Cr) の並び。明るさの幅が狭すぎて求められないときは None。
     """
-    m, offset = yuv_matrix(bt709, full_range, bits)
+    m, offset = yuv_matrix(matrix, full_range, bits)
     rgb = (samples - np.array(offset, np.float32)) @ m.reshape(3, 3)     # 各画素の R, G, B
     bright = float(np.clip(WB_WHITE / max(float(np.percentile(rgb[:, 1], 99)), 1e-3), 1.0, WB_BRIGHT))
     rgb = rgb[rgb.max(1) < 0.98]           # 白飛びした画素は色が分からない
@@ -582,9 +604,7 @@ class VideoRenderer(QQuickRhiItemRenderer):
         self.dummy = rhi.newTexture(QRhiTexture.R8, QSize(1, 1))
         self.dummy.create()
         self.sets = [TextureSet(), TextureSet()]
-        self.overlay_tex = None
-        self.overlay_srb = None
-        self.overlay_key = None
+        self.overlays = {}          # 重ねる画像の名前 → (テクスチャ, シェーダーの入力, 送った画像の cacheKey)
 
         rpd = self.renderTarget().renderPassDescriptor()
         layout = QRhiVertexInputLayout()
@@ -751,26 +771,26 @@ class VideoRenderer(QQuickRhiItemRenderer):
         self._upload(nxt, self.sets[back], u)
         cb.resourceUpdate(u)
 
-    def _overlay(self, image, u):
-        """文字や枠の画像を、変わったときだけテクスチャへ送る。"""
-        key = image.cacheKey()
-        if key == self.overlay_key:
-            return
-        size = image.size()
-        if self.overlay_tex is None or self.overlay_tex.pixelSize() != size:
-            if self.overlay_tex is not None:
-                self.overlay_tex.destroy()
-                self.overlay_srb.destroy()
-            self.overlay_tex = self.rhi().newTexture(QRhiTexture.RGBA8, size)
-            self.overlay_tex.create()
+    def _overlay(self, name, image, u):
+        """重ねる画像 (GpuWindow.overlay_images の 1 つ) を、変わったときだけテクスチャへ送る。使うシェーダーの
+        入力を返す。名前ごとにテクスチャを持ち、大きさが変わったら作り直す。"""
+        tex, srb, key = self.overlays.get(name, (None, None, None))
+        if key == image.cacheKey():
+            return srb
+        if tex is None or tex.pixelSize() != image.size():
+            if tex is not None:
+                tex.destroy()
+                srb.destroy()
+            tex = self.rhi().newTexture(QRhiTexture.RGBA8, image.size())
+            tex.create()
             srb = self.rhi().newShaderResourceBindings()
             srb.setBindings([QRhiShaderResourceBinding.uniformBuffer(0, VS, self.ubufs[2]),
-                             QRhiShaderResourceBinding.sampledTexture(1, FS, self.overlay_tex, self.samplers[True])])
+                             QRhiShaderResourceBinding.sampledTexture(1, FS, tex, self.samplers[True])])
             srb.create()
-            self.overlay_srb = srb
         self._keep.append(image)
-        u.uploadTexture(self.overlay_tex, image)
-        self.overlay_key = key
+        u.uploadTexture(tex, image)
+        self.overlays[name] = (tex, srb, image.cacheKey())
+        return srb
 
     # ---------- 描く ----------
     def synchronize(self, item):
@@ -819,10 +839,12 @@ class VideoRenderer(QQuickRhiItemRenderer):
                 self._set_uniforms(u, self.ubufs[1],
                                    video_uniforms(self.corr, matrix, offset, scale, semi, ndc_rect(mini, W, H)))
                 srbs.append(self._srb(self.front, ("mini", nearest), self.ubufs[1]))
-            image = v.overlay_image(mini, size)
-        else:
-            image = v.placeholder_image(size)
-        self._overlay(image, u)
+        images = v.overlay_images(mini, size, has)
+        overlays = [(self._overlay(name, image, u), x, y, image) for name, image, x, y in images]
+        for name in self.overlays.keys() - {name for name, *_ in images}:     # もう出さないもの
+            tex, srb, _ = self.overlays.pop(name)
+            srb.destroy()
+            tex.destroy()
         if self.sdi_drawn is not None:
             self._read_sdi(u)
 
@@ -835,9 +857,11 @@ class VideoRenderer(QQuickRhiItemRenderer):
                 cb.setVertexInput(0, [(self.vbuf, 0)])
                 cb.draw(4)
         cb.setGraphicsPipeline(self.overlay_ps)
-        cb.setShaderResources(self.overlay_srb)
-        cb.setVertexInput(0, [(self.vbuf, 0)])
-        cb.draw(4)
+        for srb, x, y, image in overlays:      # 画像の範囲だけに描く (QRhi のビューポートは左下が原点)
+            cb.setViewport(QRhiViewport(x, size.height() - y - image.height(), image.width(), image.height()))
+            cb.setShaderResources(srb)
+            cb.setVertexInput(0, [(self.vbuf, 0)])
+            cb.draw(4)
         cb.endPass()
 
         self._collect_sdi()
@@ -1075,7 +1099,7 @@ class GpuWindow(ViewBase, QQuickWindow):
         super().__init__()
         self._init_view()
         self.setColor(QColor(Qt.black))
-        self.bt709, self.full_range = True, False
+        self.matrix, self.full_range = "bt709", False
         self._color_key = self._color = None   # 色変換の係数の作り置き (color_matrix)
         self.wb = None              # 自動WB の R・G・B の (倍率, ずれ) (入力の表示で使う。white_balance)
         self.next_picture = None    # 次に表示するコマを返す関数 (再生中だけ。先に送っておく)
@@ -1087,7 +1111,9 @@ class GpuWindow(ViewBase, QQuickWindow):
         self._sdi_retry = False     # 描けなかった変化を後で描き直す予定があるか
         self._sdi_seq_serial = None   # 順番に並べるとき: 最後に数えた新しいコマ (serial) と、数えた枚数
         self._sdi_seq_count = 0
-        self._overlay = self._overlay_key = None
+        self._images = {}           # 重ねるものの名前 → (中身を表す値, 画像, 描く位置 x, y) (overlay_images)
+        self._images_state = self._images_shown = None   # 最後に overlay_images が返したものと、そのときの状態
+        self._metrics = QFontMetrics(QFont(), QImage(1, 1, QImage.Format_RGBA8888_Premultiplied))
         self.item = VideoItem(self)
         self.sceneGraphError.connect(lambda error, message: self.fail(message))
 
@@ -1104,8 +1130,8 @@ class GpuWindow(ViewBase, QQuickWindow):
         if self.on_failure:
             QTimer.singleShot(0, lambda: self.on_failure(reason))
 
-    def set_color(self, bt709, full_range):
-        self.bt709, self.full_range = bt709, full_range
+    def set_color(self, matrix, full_range):
+        self.matrix, self.full_range = matrix, full_range
         self.update()
 
     def color_matrix(self, bits):
@@ -1113,18 +1139,22 @@ class GpuWindow(ViewBase, QQuickWindow):
 
         書き換えのたびに描くので、毎回計算しない (自動WB が入っていると連立方程式も解くため)。
         """
-        key = (self.bt709, self.full_range, bits, self.wb)
+        key = (self.matrix, self.full_range, bits, self.wb)
         if key != self._color_key:
-            self._color = apply_white_balance(*yuv_matrix(self.bt709, self.full_range, bits), self.wb)
+            self._color = apply_white_balance(*yuv_matrix(self.matrix, self.full_range, bits), self.wb)
             self._color_key = key
         return self._color
 
     def update(self):
-        self.item.update()
+        # 使えなくなった後 (CPU 描画に切り替えた後) は、遅れて届くタイマーから呼ばれても、消えた部品に触らない
+        if not self.failed:
+            self.item.update()
 
     def render_soon(self):
         """すぐ描き直す。update() は Windows では 5 ms ほど待ってから描くため、144Hz では
         書き換え 1 回分 (6.9 ms) に間に合わない。描画の要求を直接イベントとして送る。"""
+        if self.failed:
+            return
         self.item.update()
         QCoreApplication.postEvent(self, QEvent(QEvent.UpdateRequest))
 
@@ -1137,40 +1167,60 @@ class GpuWindow(ViewBase, QQuickWindow):
         super().resizeEvent(e)
 
     # ---------- 文字や枠 ----------
-    def _paint_image(self, key, paint, size):
-        """文字や枠 (paint) を描いた透明な画像 (描く先と同じ size 画素)。中身が変わったときだけ描き直す。
+    def overlay_images(self, mini, size, has):
+        """画像に重ねるものを [(名前, 透明な画像, 描く位置 x, y)] で返す (位置と大きさは描く先 size の画素)。
+        動画が無ければ (has が False) 案内の画面。
 
-        毎コマ QPainter で文字を描くと 1.5 ms ほどかかり、144Hz (1 回 6.9 ms) では重い。
-        同じ画像のままならテクスチャへも送り直さない (VideoRenderer._overlay)。
-        大きさは描く先の画素数に合わせる。自分で幅 × 拡大率を丸めると、Windows の 125% / 150% などでは
-        Qt の丸めと 1 画素違うことがあり、文字や枠が 1 画素ずれてにじむ。
+        毎コマ QPainter で文字を描くと重いので、範囲ごとの小さな画像にし、中身が変わったものだけ描き直す。
+        同じ画像のままならテクスチャへも送り直さない (VideoRenderer._overlay)。画面全体を 1 枚にすると、
+        ミニマップを出して動かすたびに 25MB ほどを描いて送ることになる。
         """
-        w, h = max(1, size.width()), max(1, size.height())
-        key = (w, h, self.width(), self.height()) + key
-        if key != self._overlay_key:
-            image = QImage(w, h, QImage.Format_RGBA8888_Premultiplied)
-            image.setDevicePixelRatio(w / max(1, self.width()))
-            image.fill(Qt.transparent)
-            painter = QPainter(image)
-            paint(painter)
-            painter.end()
-            self._overlay, self._overlay_key = image, key
-        return self._overlay
-
-    def overlay_image(self, mini, size):
-        key = (self.stats_text, self.stats_warn, round(self.zoom_level(), 2),
-               None if self.sel is None else self.sel.getRect(),
-               None if mini is None else (round(self.s, 6), round(self.tx, 1), round(self.ty, 1)))
-        return self._paint_image(key, lambda p: self.draw_overlays(p, mini), size)
-
-    def placeholder_image(self, size):
-        return self._paint_image(("placeholder", self.placeholder), self.draw_placeholder, size)
+        # 再生中はほとんどの書き換えで何も変わらないので、範囲や文字の大きさを求める前に確かめる
+        state = (has, size.width(), size.height(), self.width(), self.height(), self.placeholder)
+        if has:
+            state += (self.stats_text, self.stats_warn, round(self.zoom_level(), 2),
+                      None if self.sel is None else self.sel.getRect(),
+                      None if mini is None else (round(self.s, 6), round(self.tx, 1), round(self.ty, 1)),
+                      None if mini is None else mini.getRect())
+        if state == self._images_state:
+            return self._images_shown
+        if has:
+            parts = self.overlay_parts(mini, self._metrics)
+        else:
+            parts = [("placeholder", self.area(), self.placeholder, self.draw_placeholder)]
+        full_w, full_h = max(1, size.width()), max(1, size.height())
+        # 大きさは描く先の画素数に合わせる。自分で幅 × 拡大率を丸めると、Windows の 125% / 150% などでは
+        # Qt の丸めと 1 画素違うことがあり、文字や枠が 1 画素ずれてにじむ
+        dpr = full_w / max(1, self.width())
+        images = []
+        for name, rect, value, paint in parts:
+            # 範囲を画素の境目まで広げ (にじみの分も 1 画素足す)、画面からはみ出す分は切る
+            x0, y0 = max(0, math.floor(rect.left() * dpr) - 1), max(0, math.floor(rect.top() * dpr) - 1)
+            x1, y1 = min(full_w, math.ceil(rect.right() * dpr) + 1), min(full_h, math.ceil(rect.bottom() * dpr) + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            key = (x0, y0, x1, y1, dpr, rect.getRect(), value)
+            cached = self._images.get(name)
+            if cached is None or cached[0] != key:
+                image = QImage(x1 - x0, y1 - y0, QImage.Format_RGBA8888_Premultiplied)
+                image.setDevicePixelRatio(dpr)
+                image.fill(Qt.transparent)
+                painter = QPainter(image)
+                painter.translate(-x0 / dpr, -y0 / dpr)
+                paint(painter)
+                painter.end()
+                cached = self._images[name] = (key, image, x0, y0)
+            images.append((name, *cached[1:]))
+        shown = {name for name, *_ in images}
+        self._images = {name: v for name, v in self._images.items() if name in shown}
+        self._images_state, self._images_shown = state, images
+        return images
 
     # ---------- SDI 出力 ----------
     def sdi_state(self):
         """SDI へ送る絵を決めるもの。変わったときだけ描き直して送る。"""
         return (self.serial, round(self.s, 9), round(self.tx, 3), round(self.ty, 3), self.width(), self.height(),
-                self.pixelated, self.bt709, self.full_range, self.wb, id(self.sdi))
+                self.pixelated, self.matrix, self.full_range, self.wb, id(self.sdi))
 
     def _poll_sdi_later(self, ms):
         if not self._sdi_poll:

@@ -3,9 +3,7 @@ chcp 65001 >nul
 rem Zoom Video Player をビルドする。出来上がりは dist\ZoomVideoPlayer\ZoomVideoPlayer.exe (フォルダ形式)。
 rem exe 1 本にするときは build_onefile.bat を使う (出来上がりは dist\ZoomVideoPlayer.exe)
 cd /d "%~dp0"
-if not exist ".venv\Scripts\python.exe" (
-  python -m venv .venv || goto :error
-)
+call "%~dp0setup_venv.bat" || goto :error
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt pyinstaller || goto :error
 rem SDI 出力用のライブラリ。DeckLink SDK か Visual Studio が見つからなければ SDI 出力なしでビルドする
 rem フォルダ付きで呼ぶ (NoDefaultCurrentDirectoryInExePath が設定されていると今のフォルダから探さないため)

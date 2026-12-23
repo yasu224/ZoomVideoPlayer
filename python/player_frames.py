@@ -196,10 +196,18 @@ class Decoder:
             target=decode_worker, daemon=True,
             args=(path, fmt, self.shm.name, self.slots, self.cmd_q, self.ready_q, self.free_q,
                   self.clock.values, self.decoded, self.sent, self.started, hw))
-        self.proc.start()
+        try:
+            self.proc.start()
+        except Exception:
+            self._free_shm()          # 作りかけの共有メモリ (最大 256MB) を残さない
+            raise
         self.session = 0
         self.active = False      # 実行中のセッションがある (SESSION_END 未着)
         self.params = None       # 実行中のセッションの (開始秒, fps, ループ)
+
+    def alive(self):
+        """デコード用プロセスが動いているか (デコーダーの異常などで、プロセスごと落ちることがある)。"""
+        return self.proc.is_alive()
 
     def play(self, t, fps, loop=None):
         """t 秒からデコードを始める。表示の時計は最初のコマを表示したときに合わせる。"""
@@ -254,6 +262,8 @@ class Decoder:
             try:
                 session, slot, _ = self.ready_q.get(timeout=0.1)
             except queue.Empty:
+                if not self.alive():       # 落ちている: 待っても終わりの知らせは来ない
+                    break
                 continue
             self.got += 1
             if slot >= 0:
@@ -268,6 +278,9 @@ class Decoder:
         self.proc.join(2)
         if self.proc.is_alive():
             self.proc.terminate()
+        self._free_shm()
+
+    def _free_shm(self):
         self.pictures.clear()
         try:
             self.shm.close()

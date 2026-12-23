@@ -23,6 +23,7 @@ from player_encode import HqxWriter, encoder_candidates, open_first, output_path
 from player_frames import Picture
 from player_os import IS_MAC
 
+LOCK_SECONDS = 0.05          # カメラのプロセスと共有する数値のロックを待つ長さ (ふつうは数マイクロ秒で取れる)
 BUFFERS = capture.BUFFERS    # 入力ごとのバッファの数 (表示中・最新・書き込み中 + 予備)
 
 
@@ -195,8 +196,11 @@ class CameraInput:
     """カメラ。別プロセス (player_capture.camera_worker) が読んで共有メモリのバッファへ書いたコマを受け取る。
 
     macOS では映像が届いていないとカメラの読み取りが止められないので、閉じるときに止まらなければ
-    プロセスごと終わらせる。
+    プロセスごと終わらせる。プロセスが落ちたら開き直す (_check_process。status() を呼ぶたびに確かめる)。
     """
+
+    MAX_RESTARTS = 3                  # 続けてこの回数まで開き直す
+    STABLE_SECONDS = 10.0             # 開き直してからこれだけ映れば、続けて落ちたとはみなさない
 
     def __init__(self, device):
         self.device = device
@@ -214,6 +218,10 @@ class CameraInput:
         self._shm = None
         self._views = []
         self._proc = None
+        self._note = ""               # プロセスが落ちて開き直しているときの説明
+        self._restarts = 0            # 続けて開き直した回数
+        self._restarted_at = 0.0
+        self._counts = (0, 0)         # 開き直す前までに受け取った・落としたコマ数
 
     def open(self):
         import multiprocessing as mp
@@ -261,7 +269,7 @@ class CameraInput:
         self._shm = shm
         self._serial = serial
         self.fmt, self.size = fmt, (w, h)
-        self.fps = fps or self._state[capture.S_FPS]     # fps をコマの時刻から求めた後の形式の知らせもある
+        self.fps = fps or self._value(capture.S_FPS)     # fps をコマの時刻から求めた後の形式の知らせもある
         self._name_mode()
 
     def _name_mode(self):
@@ -276,10 +284,42 @@ class CameraInput:
                 pass
             self._shm = None
 
+    def _check_process(self):
+        """読み取りのプロセスが落ちていたら (カメラのドライバーの異常など) 開き直す。続けて落ちるならやめて知らせる。"""
+        if self._proc is None:
+            return
+        if self._proc.is_alive():
+            if self.signal:
+                self._note = ""
+                if time.monotonic() - self._restarted_at > self.STABLE_SECONDS:
+                    self._restarts = 0
+            return
+        if self._restarts >= self.MAX_RESTARTS:
+            self._note = "カメラの読み取りが続けて止まりました (カメラをつなぎ直し、入力を選び直してください)"
+            return
+        code = self._proc.exitcode
+        self._unlink_left()
+        self._counts = self.stats()
+        self._close_shm()
+        self._views, self._shm_names = [], []
+        self._serial = self.last_no = 0
+        self.error = self.problem = ""       # 落ちたプロセスが知らせたものは残さない
+        self._restarts += 1
+        self._restarted_at = time.monotonic()
+        self._note = f"カメラの読み取りが止まったため、開き直しています (終了コード {code})"
+        self.open()
+
+    def _value(self, i):
+        """共有の数値を 1 つ、ロックせずに読む (プロセスがロックしたまま落ちても、画面側が止まらないように)。"""
+        return self._state.get_obj()[i]
+
     def latest(self):
         self._poll()
-        st = self._state
-        with st.get_lock():
+        lock = self._state.get_lock()
+        if not lock.acquire(timeout=LOCK_SECONDS):      # プロセスがロックしたまま落ちた (_check_process で開き直す)
+            return None
+        try:
+            st = self._state.get_obj()
             if int(st[capture.S_SERIAL]) != self._serial or not self._views:
                 return None
             idx, no = int(st[capture.S_LATEST]), int(st[capture.S_LATEST_NO])
@@ -287,21 +327,26 @@ class CameraInput:
                 return None
             st[capture.S_HELD] = idx
             t = st[capture.S_LATEST_T]
+        finally:
+            lock.release()
         self.last_no = no
         w, h = self.size
         return Picture(t + no * 1e-9, self.fmt, w, h, self._views[idx])
 
     def stats(self):
-        return int(self._state[capture.S_FRAMES]), int(self._state[capture.S_DROPPED])
+        frames, dropped = self._counts
+        return frames + int(self._value(capture.S_FRAMES)), dropped + int(self._value(capture.S_DROPPED))
 
     @property
     def signal(self):
-        return time.time() - self._state[capture.S_LAST_AT] < 1.0
+        last = self._value(capture.S_LAST_AT)
+        return last > 0 and time.monotonic() - last < 1.0
 
     def status(self):
         self._poll()
-        if self.error:
-            return self.error
+        self._check_process()
+        if self._note or self.error:
+            return self._note or self.error
         if not self.signal:
             return "信号なし (映像が届いていません)"
         return self.mode_name

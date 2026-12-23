@@ -696,21 +696,21 @@ class WhiteBalanceTest(unittest.TestCase):
         """R, G, B (0〜1) の並びを、BT.709 の限定範囲の (Y, Cb, Cr) の並びにする。"""
         import numpy as np
         from player_view import yuv_matrix
-        m, offset = yuv_matrix(True, False)
+        m, offset = yuv_matrix("bt709", False)
         return (rgb @ np.linalg.inv(m.reshape(3, 3)) + np.array(offset)).astype(np.float32)
 
     @staticmethod
     def corrected(samples, wb):
         import numpy as np
         from player_view import apply_white_balance, yuv_matrix
-        m, offset = apply_white_balance(*yuv_matrix(True, False), wb)
+        m, offset = apply_white_balance(*yuv_matrix("bt709", False), wb)
         return (samples - np.array(offset)) @ m.reshape(3, 3)
 
     def test_gray_needs_no_correction(self):
         import numpy as np
         from player_view import white_balance
         gray = np.repeat(np.linspace(0.05, 0.95, 400)[:, None], 3, 1)
-        gains, shifts = white_balance(self.samples_of(gray), True, False)
+        gains, shifts = white_balance(self.samples_of(gray), "bt709", False)
         np.testing.assert_allclose(gains, 1, atol=1e-3)
         np.testing.assert_allclose(shifts, 0, atol=1e-3)
 
@@ -721,7 +721,7 @@ class WhiteBalanceTest(unittest.TestCase):
         g = np.linspace(0.15, 0.95, 400)
         tinted = np.stack([0.9 * g - 0.1, g, 0.85 * g + 0.15], -1)
         samples = self.samples_of(tinted)
-        wb = white_balance(samples, True, False)
+        wb = white_balance(samples, "bt709", False)
         self.assertGreater(wb[0][0], 1.0)            # R は上げ、B は黒を沈める
         self.assertLess(wb[1][2], 0.0)
         rgb = self.corrected(samples, wb)
@@ -734,7 +734,7 @@ class WhiteBalanceTest(unittest.TestCase):
         from player_view import WB_WHITE, white_balance
         gray = np.repeat(np.linspace(0.05, 0.5, 400)[:, None], 3, 1)
         samples = self.samples_of(gray)
-        rgb = self.corrected(samples, white_balance(samples, True, False))
+        rgb = self.corrected(samples, white_balance(samples, "bt709", False))
         self.assertAlmostEqual(float(np.percentile(rgb[:, 1], 99)), WB_WHITE, delta=1e-3)
         np.testing.assert_allclose(rgb[:, 0], rgb[:, 1], atol=1e-3)
         np.testing.assert_allclose(rgb[:, 2], rgb[:, 1], atol=1e-3)
@@ -744,4 +744,4 @@ class WhiteBalanceTest(unittest.TestCase):
         import numpy as np
         from player_view import white_balance
         black = np.full((400, 3), 0.02)
-        self.assertIsNone(white_balance(self.samples_of(black), True, False))
+        self.assertIsNone(white_balance(self.samples_of(black), "bt709", False))
