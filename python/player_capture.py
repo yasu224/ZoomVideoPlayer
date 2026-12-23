@@ -15,7 +15,8 @@ import time
 from fractions import Fraction
 
 from player_os import IS_MAC, IS_WIN, ObjC, bundled_file
-from player_core import attach_shared_memory, even_size, frame_size, gpu_format, unlink_shared_memory, write_frame
+from player_core import (attach_shared_memory, even_size, exit_with_parent, frame_size, gpu_format, unlink_shared_memory,
+                         write_frame)
 
 BUFFERS = 4           # バッファの数 (表示中・最新・書き込み中 + 予備)
 WAIT_SECONDS = 0.002  # コマがまだ届いていないときに待つ時間
@@ -577,10 +578,17 @@ class CameraCapture:
                 pass
             unlink_shared_memory(shm)
 
+    def unlink_all(self):
+        """画面側が突然いなくなったとき: 共有メモリの名前だけ消す (読んでいる最中かもしれないので閉じない。
+        このプロセスが終わればメモリも解放される)。"""
+        for shm in list(self.shms):
+            unlink_shared_memory(shm)
+
 
 def camera_worker(index, name, state, messages, stop, mode=None):
     """別プロセスの入口。mode は使う人が選んだ形式 (None なら自動で選ぶ)。"""
     capture = CameraCapture(lambda: open_camera(index, name, mode), state, messages, stop)
+    exit_with_parent(capture.unlink_all)
     if not isinstance(index, str):          # 本物のカメラのときだけ (動画ファイルで確かめるときは要らない)
         capture.effects = CameraEffects()
         capture.effects.turn_off_center_stage()

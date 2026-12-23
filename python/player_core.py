@@ -5,7 +5,10 @@
 """
 import functools
 import math
+import multiprocessing
+import os
 import queue
+import threading
 import time
 from fractions import Fraction
 
@@ -507,6 +510,27 @@ def unlink_shared_memory(shm):
         pass
 
 
+def exit_with_parent(cleanup=None):
+    """子プロセスの中で呼ぶ: 画面側のプロセスが突然いなくなったら (強制終了や異常終了)、このプロセスも終わらせる。
+
+    命令や止める合図を待っているだけだと、画面側がいなくなっても待ち続け、プロセスとメモリが残る。
+    親が終わるのを裏のスレッドで待つ (OS の知らせを待つだけなので、動いている間の負荷はない)。
+    命令を待っている本体は止められないので、cleanup を呼んでからプロセスごと終わる。
+    """
+    parent = multiprocessing.parent_process()
+    if parent is None:                     # 子プロセスではない
+        return
+
+    def watch():
+        parent.join()
+        try:
+            if cleanup is not None:
+                cleanup()
+        finally:
+            os._exit(1)
+    threading.Thread(target=watch, name="exit-with-parent", daemon=True).start()
+
+
 def decode_worker(path, fmt, shm_name, slots, cmd_q, ready_q, free_q, clock_values, decoded, sent, started,
                   hw=False):
     """再生用のデコードを続ける。命令: ("play", セッション, 開始秒, fps, ループ) / ("stop",) / ("quit",)
@@ -515,6 +539,7 @@ def decode_worker(path, fmt, shm_name, slots, cmd_q, ready_q, free_q, clock_valu
     """
     import numpy as np
 
+    exit_with_parent()                # 共有メモリは画面側が作ったもので、Python の後始末のプロセスが消す
     ready_q = _CountedQueue(ready_q, sent)
     try:
         shm = attach_shared_memory(shm_name)
