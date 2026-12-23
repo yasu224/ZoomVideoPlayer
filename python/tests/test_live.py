@@ -15,6 +15,7 @@ import player_live
 import player_sdi
 from player_core import fill_frame, frame_size, plane_views, write_frame, yuv_planes
 from player_frames import Picture
+from player_os import IS_MAC
 
 
 class CameraModeTest(unittest.TestCase):
@@ -372,7 +373,7 @@ class CameraCaptureTest(unittest.TestCase):
     def test_effects_can_be_read(self):
         """macOS ではエフェクトの状態を読める (ほかの OS では何もしない)。"""
         effects = player_capture.CameraEffects()
-        self.assertEqual(effects.ok, sys.platform == "darwin")
+        self.assertEqual(effects.ok, IS_MAC)
         self.assertIsInstance(effects.enabled(), list)
 
 
@@ -559,7 +560,7 @@ class RecorderTest(unittest.TestCase):
 
     def test_records_hqx(self):
         """SDI 入力 (10bit 4:2:2) とカメラ (8bit 4:2:0) を Grass Valley HQX の AVI で書き出せる。10bit の値は保たれる。"""
-        w, h, n = 320, 180, 12
+        w, h, n = 1280, 720, 12               # 720 行より小さいと BT.601 に変換するので、値が変わる
         data = np.zeros(frame_size("p210le", w, h), np.uint8)
         y, uv = plane_views(data, "p210le", w, h)
         y[:] = 500 << 6
@@ -574,7 +575,6 @@ class RecorderTest(unittest.TestCase):
                 rec.stop()
                 self.assertIsNone(rec.error)
                 self.assertEqual((rec.written, rec.dropped), (n, 0))
-                self.assertFalse(os.path.exists(path + ".part"))
                 with av.open(path) as c:
                     s = c.streams.video[0]
                     frames = list(c.decode(s))
@@ -584,6 +584,22 @@ class RecorderTest(unittest.TestCase):
                         write_frame(got, frames[-1], "yuv422p10le", w, h)
                         for plane, value in zip(yuv_planes(got, "yuv422p10le", w, h), expect):
                             self.assertLess(abs(int(np.median(plane)) - value), 3)
+
+    def test_recording_is_marked_bt709(self):
+        """録画した動画に BT.709・映像範囲の印が付く (無いと、小さい入力は読む側が BT.601 とみなし色が変わる)。"""
+        for kind, ext in (("hevc", ".mov"), ("h264", ".mp4"), ("prores", ".mov")):
+            if player_live.pick_encoder("nv12", kind) is None:
+                continue
+            with self.subTest(kind=kind):
+                path = os.path.join(tempfile.mkdtemp(), "rec" + ext)
+                rec = player_live.Recorder(path, "nv12", 320, 180, Fraction(30), kind)
+                for i in range(3):
+                    rec.push(Picture(i / 30, "nv12", 320, 180, np.full(frame_size("nv12", 320, 180), 128, np.uint8)))
+                rec.stop()
+                self.assertIsNone(rec.error)
+                with av.open(path) as c:
+                    ctx = c.streams.video[0].codec_context
+                    self.assertEqual((int(ctx.colorspace), int(ctx.color_range)), (1, 1))
 
     def test_hqx_failure_keeps_recorded_part(self):
         """HQX の録画が途中で失敗しても (ディスクが満杯など)、それまでに書けた分は正しい AVI で残る。"""
@@ -611,7 +627,6 @@ class RecorderTest(unittest.TestCase):
             n = len(list(c.decode(video=0)))
         self.assertGreater(n, 0)
         self.assertLessEqual(n, 20)
-        self.assertFalse(os.path.exists(path + ".part"))
 
     def test_encode_failure_does_not_hang_stop(self):
         """書き出しが途中で失敗しても (ディスクが満杯など)、止めるときに固まらず、失敗を知らせる。"""

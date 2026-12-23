@@ -14,6 +14,12 @@ import av
 from player_os import IS_WIN
 
 
+def unmarked_is_bt709(height):
+    """色の規格の印が無い動画を BT.709 とみなすか (720 行以上なら BT.709、小さければ BT.601)。
+    印を付けられない HQX の AVI を書くときも、これに合わせて変換する。"""
+    return height >= 720
+
+
 class VideoSource:
     """1 つの動画ファイル。メタデータ、フレーム単位のシーク、順次デコードを受け持つ。
 
@@ -53,7 +59,7 @@ class VideoSource:
         # YUV → RGB の変換式 (GPU 描画用)。不明なときは HD 以上を BT.709 とみなす
         cc = self.stream.codec_context
         colorspace = getattr(cc, "colorspace", 2) or 2
-        self.bt709 = colorspace == 1 or (colorspace == 2 and self.height >= 720)
+        self.bt709 = colorspace == 1 or (colorspace == 2 and unmarked_is_bt709(self.height))
         self.pix_fmt = cc.pix_fmt or "yuv420p"   # デコード結果の形式 (例: yuv422p10le)
         self.full_range = getattr(cc, "color_range", 1) == 2 or self.pix_fmt.startswith("yuvj")
         self._frames = None
@@ -484,16 +490,19 @@ def attach_shared_memory(name=None, create_size=0):
 def unlink_shared_memory(shm):
     """attach_shared_memory で作った (後始末の登録をしていない) 共有メモリを消す。
 
-    標準の unlink() は後始末の登録も外そうとするので、登録していないものに使うと KeyError の警告が出る。
+    標準の unlink() は後始末の登録も外そうとするので、登録していないものに使うと KeyError の警告が出る
+    (Python 3.13 以降は track=False で開いたことを覚えているので、標準のものでよい)。
+    もう消えていれば何もしない。
     """
     import sys
     if IS_WIN:                             # Windows は、すべて閉じれば OS が消す
         return
-    if sys.version_info >= (3, 13):
-        return shm.unlink()
-    import _posixshmem
     try:
-        _posixshmem.shm_unlink(shm._name)
+        if sys.version_info >= (3, 13):
+            shm.unlink()
+        else:
+            import _posixshmem
+            _posixshmem.shm_unlink(shm._name)
     except FileNotFoundError:
         pass
 

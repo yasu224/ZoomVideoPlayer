@@ -150,6 +150,8 @@ DeckLink / UltraStudio（UltraStudio Mini Replay 12G などの再生用の機器
   「ピクセル表示」中は拡大を最近傍にする（画面と同じ見え方）。書き出しは裏で行い、進み具合を出して中止もできる。
   macOS は VideoToolbox で書くので速い（M1 で 1080p は 185〜200 コマ/秒、拡大して 4K にすると 55 コマ/秒ほど）。
   音声は書かない
+- 色は元のまま（元の BT.709 / BT.601 などの印を引き継ぎ、範囲は映像範囲にそろえる）。HQX の AVI には印を付けられないので、
+  720 行より小さい動画は、再生側が印の無い動画に当てはめる BT.601 に変換して書く（録画の HQX も同じ）
 - HQX は FFmpeg に書き出す方式が無いので、自前のエンコーダ（`hqx_enc.py`。BoatViewer のものを元に、YUV を直接
   受け取れるようにしたもの）で書く。10bit の動画は 10bit のまま（12bit 以上は 12bit）、4:2:2・画質の段階 2
   （1080p 30fps で 150〜200 Mbps ほど）。C 版（`hqx/hqx_enc.c`。`build_mac.sh` / `build.bat` が `build_hqx_mac.sh` /

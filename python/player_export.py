@@ -6,12 +6,11 @@
 
 書き出し方式の選び方と HQX の書き込みは、入力の録画と同じもの (player_encode) を使う。
 """
-import os
 import threading
 from fractions import Fraction
 
-from player_core import YUV_FORMATS, VideoSource
-from player_encode import HqxWriter, encoder_candidates, open_first
+from player_core import YUV_FORMATS, VideoSource, unmarked_is_bt709
+from player_encode import BT601, BT709, HqxWriter, encoder_candidates, open_first, output_path, remove_file
 
 # 書き出しの種類: (保存の画面に出す名前, 拡張子, 種類)
 EXPORT_FORMATS = [("ProRes 422 HQ", ".mov", "prores"), ("H.264", ".mp4", "h264"), ("HEVC", ".mp4", "hevc"),
@@ -35,7 +34,7 @@ def export_choice(chosen_filter):
 def export_path(path, chosen_filter):
     """選んだ種類の拡張子が付いていなければ付ける (MP4 に ProRes は入れられないので、種類に合わせる)。"""
     ext, _ = export_choice(chosen_filter)
-    return path if os.path.splitext(path)[1].lower() == ext else path + ext
+    return output_path(path, (ext,))
 
 
 def source_bits(pix_fmt):
@@ -94,6 +93,7 @@ class Exporter:
             self.finished = False
             self._cancel = threading.Event()
             bits = source_bits(self.src.pix_fmt)
+            self.color = self._color()
             self.hqx = None
             if kind == "hqx":
                 # 元が 12 bit 以上なら 12 bit、それ以外は 10 bit の 4:2:2 で符号にする
@@ -101,23 +101,22 @@ class Exporter:
                 self.codec, self.pix = self.hqx.codec, self.hqx.pix
             else:
                 candidates = encoder_candidates(kind, ten_bit=bits > 8)
-                self.container, self.stream, self.codec, self.pix = open_first(out_path, candidates, *size, self.rate)
-                self._copy_color()
+                self.container, self.stream, self.codec, self.pix = open_first(
+                    out_path, candidates, *size, self.rate, self.color)
         except Exception:
             self.src.close()
             raise
         self._thread = threading.Thread(target=self._run, name="exporter", daemon=True)
 
-    def _copy_color(self):
-        """元の動画の色の情報 (BT.709 / BT.601、映像範囲 / フル範囲) を書き出す動画にも書く。"""
-        src, dst = self.src.stream.codec_context, self.stream.codec_context
-        for name in ("color_range", "colorspace", "color_primaries", "color_trc"):
-            try:
-                value = getattr(src, name)
-                if value:
-                    setattr(dst, name, value)
-            except (AttributeError, ValueError, TypeError):
-                pass
+    def _color(self):
+        """書き出す動画に付ける色の情報。元の動画に書いてあるものを引き継ぎ、無ければ画面と同じ見なし方
+        (VideoSource.bt709) を書く。範囲はいつも映像範囲 (フル範囲の動画は _graph で映像範囲にする)。"""
+        color = dict(BT709 if self.src.bt709 else BT601)
+        for name in ("colorspace", "color_primaries", "color_trc"):
+            value = int(getattr(self.src.stream.codec_context, name, 2) or 2)
+            if value not in (0, 2):              # 0: RGB、2: 書いていない
+                color[name] = value
+        return color
 
     def start(self):
         self._thread.start()
@@ -133,7 +132,12 @@ class Exporter:
         self._thread.join(timeout)
 
     def _graph(self, frame):
-        """切り出し → 拡大縮小 → 書き出し方式の形式、のフィルター。"""
+        """切り出し → 拡大縮小と形式の変換、のフィルター。
+
+        scale には色の規格と範囲をいつも明示する。任せると、BT.709 と書いてある動画の値が BT.601 のものに
+        変換され、色が変わる。規格は元のまま (HQX の AVI には書けないので、読む側が大きさから推測する規格に
+        合わせる: 720 行以上は BT.709、小さければ BT.601)、範囲は映像範囲にそろえる。
+        """
         import av.filter
         x, y, w, h = self.crop
         graph = av.filter.Graph()
@@ -141,9 +145,12 @@ class Exporter:
                                   time_base=self.src.stream.time_base)]
         if (x, y, w, h) != (0, 0, frame.width, frame.height):
             nodes.append(graph.add("crop", f"{w}:{h}:{x}:{y}"))
-        if (w, h) != tuple(self.size):
-            flags = "neighbor" if self.pixelated else "lanczos"
-            nodes.append(graph.add("scale", f"{self.size[0]}:{self.size[1]}:flags={flags}"))
+        flags = "neighbor" if self.pixelated else "lanczos"
+        matrix = {1: "bt709", 9: "bt2020", 10: "bt2020"}.get(self.color["colorspace"], "bt601")
+        out_matrix = ("bt709" if unmarked_is_bt709(self.size[1]) else "bt601") if self.hqx else matrix
+        nodes.append(graph.add("scale", f"{self.size[0]}:{self.size[1]}:flags={flags}"
+                                        f":in_color_matrix={matrix}:out_color_matrix={out_matrix}"
+                                        f":in_range={'full' if self.src.full_range else 'limited'}:out_range=limited"))
         nodes.append(graph.add("format", self.pix))
         nodes.append(graph.add("buffersink"))
         for a, b in zip(nodes, nodes[1:]):
@@ -187,7 +194,7 @@ class Exporter:
                 self.done += 1
             if not self._cancel.is_set():
                 if self.hqx:
-                    self.hqx.close()             # 残りを書いて、正しい AVI に入れ直す
+                    self.hqx.close()             # 残りを書いて仕上げる
                     self.done = self.hqx.written
                 else:
                     for packet in self.stream.encode():
@@ -203,9 +210,6 @@ class Exporter:
             except Exception as e:
                 self.error = self.error or f"ファイルを閉じられません: {type(e).__name__}: {e}"
             self.src.close()
-            if self._cancel.is_set():
-                try:
-                    os.remove(self.out_path)      # 止めたら書きかけは残さない
-                except OSError:
-                    pass
+            if self._cancel.is_set() or self.error:
+                remove_file(self.out_path)        # 書きかけは残さない (元の動画はあるので、書き出し直せる)
             self.finished = True

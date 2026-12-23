@@ -8,7 +8,6 @@
 どちらも画面 (GPU) がそのまま読める形式で、録画 (HEVC) にもそのまま渡せる。
 """
 import ctypes
-import os
 import queue
 import threading
 import time
@@ -20,7 +19,7 @@ import player_capture as capture
 import player_sdi
 from player_capture import camera_names
 from player_core import attach_shared_memory, fill_frame, frame_size, unlink_shared_memory
-from player_encode import HqxWriter, encoder_candidates, open_first
+from player_encode import HqxWriter, encoder_candidates, open_first, output_path
 from player_frames import Picture
 from player_os import IS_MAC
 
@@ -354,19 +353,22 @@ def record_filters():
     return [f"{name} ({' '.join('*' + e for e in exts)})" for name, exts, _ in RECORD_FORMATS]
 
 
-def record_choice(chosen_filter):
-    """保存の画面で選んだ種類の (標準の拡張子, 形式の種類)。知らない種類 (前の版で選んだものなど) なら先頭。"""
+def _record_format(chosen_filter):
+    """保存の画面で選んだ種類の (使える拡張子, 形式の種類)。知らない種類 (前の版で選んだものなど) なら先頭。"""
     filters = record_filters()
-    _, exts, kind = RECORD_FORMATS[filters.index(chosen_filter) if chosen_filter in filters else 0]
+    return RECORD_FORMATS[filters.index(chosen_filter) if chosen_filter in filters else 0][1:]
+
+
+def record_choice(chosen_filter):
+    """保存の画面で選んだ種類の (標準の拡張子, 形式の種類)。"""
+    exts, kind = _record_format(chosen_filter)
     return exts[0], kind
 
 
 def record_path(path, chosen_filter):
     """保存の画面で選んだ名前に、その種類で使える拡張子が付いていなければ、標準の拡張子を付ける
     (MP4 には ProRes を、AVI 以外には HQX を入れられない)。"""
-    filters = record_filters()
-    _, exts, _ = RECORD_FORMATS[filters.index(chosen_filter) if chosen_filter in filters else 0]
-    return path if os.path.splitext(path)[1].lower() in exts else path + exts[0]
+    return output_path(path, _record_format(chosen_filter)[0])
 
 
 def pick_encoder(fmt, kind="hevc"):
@@ -395,7 +397,7 @@ class Recorder:
         self.path, self.fmt, self.width, self.height, self.rate = path, fmt, width, height, rate
         self.hqx = None
         if kind == "hqx":
-            self.hqx = HqxWriter(path, width, height, rate)
+            self.hqx = HqxWriter(path, width, height, rate, from_bt709=True)   # 入力は画面でも BT.709 とみなす
             self.codec, self.pix = self.hqx.codec, self.hqx.pix
         else:
             candidates = encoder_candidates(kind, fmt, realtime=True)
@@ -453,7 +455,7 @@ class Recorder:
         finally:
             try:
                 if self.hqx:
-                    # 残りを書いて、正しい AVI に入れ直す。途中で失敗したときも、それまでに書けた分は残す
+                    # 残りを書いて仕上げる。途中で失敗したときも、それまでに書けた分は残す
                     self.hqx.close(keep_pending=ok)
                     self.written = self.hqx.written
                 else:

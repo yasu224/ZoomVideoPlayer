@@ -12,7 +12,7 @@ from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 import player_encode
-import player_export
+from player_core import VideoSource
 from player_export import Exporter, export_choice, export_filters, export_path, fit_size, visible_rect
 from tests.videos import make_video, read_index_frame
 
@@ -33,6 +33,15 @@ def read_all(path):
         info = SimpleNamespace(codec=s.codec_context.name, width=s.width, height=s.height,
                                pix_fmt=s.codec_context.pix_fmt, rate=s.average_rate)
         return info, list(c.decode(s))
+
+
+def to_rgb(yuv, bt709, full):
+    """8bit の値の YUV を RGB (0〜255) に。"""
+    kr, kb = (0.2126, 0.0722) if bt709 else (0.299, 0.114)
+    y, u, v = yuv
+    y, u, v = (y, u - 128, v - 128) if full else ((y - 16) * 255 / 219, (u - 128) * 255 / 224, (v - 128) * 255 / 224)
+    r, b = y + 2 * (1 - kr) * v, y + 2 * (1 - kb) * u
+    return tuple(np.clip((r, (y - kr * r - kb * b) / (1 - kr - kb), b), 0, 255))
 
 
 class GeometryTest(unittest.TestCase):
@@ -129,13 +138,71 @@ class ExporterTest(unittest.TestCase):
         s, frames = read_all(out)
         self.assertEqual((s.codec, len(frames), s.rate), ("hqx", 80, 120))
         self.assertEqual([read_index_frame(f) for f in (frames[0], frames[-1])], [70, 149])
-        self.assertFalse(os.path.exists(out + ".part"))
+        self.assertEqual(os.listdir(self.dir), [os.path.basename(out)])
         src10 = make_video(Fraction(60), 30, pix_fmt="yuv422p10le")
         ex, out = self.export("hqx", src10, 0, 9 / 60, (0, 0, 320, 180), (320, 180), ext=".avi")
         s, frames = read_all(out)
         plane = frames[0].reformat(format="yuv422p10le").planes[0]
         y = np.frombuffer(plane, np.uint16).reshape(s.height, plane.line_size // 2)[:, :s.width]
         self.assertLess(abs(int(np.median(y[40:80])) - 400), 3)
+
+    def test_small_crop_keeps_colors(self):
+        """720 行より小さく切り出しても色が変わらない: BT.709 の印を付ける。印を付けられない HQX は、読む側が
+        推測する BT.601 に変換する。フル範囲の動画は映像範囲に変換する。"""
+        yuv = (145, 54, 34)                       # BT.709 の緑
+        for full in (False, True):
+            src = os.path.join(self.dir, f"src{full}.mp4")
+            with av.open(src, "w") as o:
+                s = o.add_stream("libx264", rate=30)
+                s.width, s.height, s.pix_fmt = 1280, 720, "yuvj420p" if full else "yuv420p"
+                s.options = {"crf": "1", "preset": "ultrafast", "x264-params":
+                             "colorprim=bt709:transfer=bt709:colormatrix=bt709" + (":fullrange=on" if full else "")}
+                for n in range(3):
+                    f = av.VideoFrame(1280, 720, s.pix_fmt)
+                    for plane, v in zip(f.planes, yuv):
+                        np.frombuffer(plane, np.uint8)[:] = v
+                    f.pts = n
+                    o.mux(s.encode(f))
+                o.mux(s.encode())
+            want = to_rgb(yuv, True, full)
+            for kind, ext in (("prores", ".mov"), ("h264", ".mp4"), ("hevc", ".mp4"), ("hqx", ".avi")):
+                if kind != "hqx" and not player_encode.encoder_candidates(kind):
+                    continue
+                with self.subTest(kind=kind, full=full):
+                    _, out = self.export(kind, src, 0, 2 / 30, (0, 0, 640, 360), (640, 360), ext=ext)
+                    v = VideoSource(out)
+                    try:
+                        frame = v.next().reformat(format="yuv422p10le")
+                        got = [np.frombuffer(p, np.uint16)[8] / 4 for p in frame.planes]
+                        self.assertEqual(v.bt709, kind != "hqx")
+                        rgb = to_rgb(got, v.bt709, v.full_range)
+                    finally:
+                        v.close()
+                    self.assertLess(np.abs(np.subtract(rgb, want)).max(), 5)
+
+    def test_failure_removes_file(self):
+        """途中で失敗したら、壊れたファイルを残さず、失敗を知らせる。"""
+        src = make_video(Fraction(60), 30)
+        out = os.path.join(self.dir, "broken.mp4")
+        ex = Exporter(src, out, "h264", 0, 9 / 60, (0, 0, 320, 180), (320, 180))
+        with mock.patch.object(ex, "_graph", side_effect=OSError("No space left on device")):
+            ex.start()
+            ex.wait(30)
+        self.assertIn("No space left", ex.error)
+        self.assertFalse(os.path.exists(out))
+
+    def test_same_file(self):
+        a = os.path.join(self.dir, "Demo.mp4")
+        open(a, "w").close()
+        link = os.path.join(self.dir, "link.mp4")
+        try:
+            os.symlink(a, link)
+        except OSError:                              # Windows は権限が要る
+            link = a
+        self.assertTrue(player_encode.same_file(a, link))
+        self.assertFalse(player_encode.same_file(a, os.path.join(self.dir, "none.mp4")))
+        lower = os.path.join(self.dir, "demo.MP4")
+        self.assertEqual(player_encode.same_file(a, lower), os.path.exists(lower))
 
     def test_hqx_numpy_matches_native(self):
         """HQX の C 版と numpy 版は同じ計算 (丸めの境目で係数が 1 違うことはある)。"""
@@ -175,6 +242,8 @@ class ExportFromWindowTest(unittest.TestCase):
         w.show()
         try:
             w.load(src)
+            start, end = w.export_range()                # A・B が無ければ全体 (300 コマ)
+            self.assertEqual(round((end - start) * 120) + 1, 300)
             w.seek_paused(40 / 120)
             w.set_point("A")
             w.seek_paused(59 / 120)
@@ -200,6 +269,22 @@ class ExportFromWindowTest(unittest.TestCase):
             self.assertEqual((s.width, s.height), crop[2:])
         finally:
             w.close()
+
+
+class ConfirmOutputTest(unittest.TestCase):
+    def test_asks_only_when_extension_was_added(self):
+        """拡張子を付けて名前が変わり、その名前のファイルがあるときだけ、上書きしてよいか聞く。"""
+        import player_gui
+        path = os.path.join(tempfile.mkdtemp(), "a.mp4")
+        confirm = player_gui.MainWindow.confirm_output
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.No) as ask:
+            self.assertEqual(confirm(None, path[:-4], path), path)          # まだ無い
+            open(path, "w").close()
+            self.assertEqual(confirm(None, path, path), path)               # 保存の画面がもう聞いている
+            ask.assert_not_called()
+            self.assertIsNone(confirm(None, path[:-4], path))
+            ask.return_value = QMessageBox.Yes
+            self.assertEqual(confirm(None, path[:-4], path), path)
 
 
 if __name__ == "__main__":

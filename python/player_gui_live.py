@@ -325,7 +325,9 @@ class LiveMixin:
         path, chosen = QFileDialog.getSaveFileName(self, "録画の保存先", default, ";;".join(filters), chosen)
         if not path:
             return None, None
-        path = player_live.record_path(path, chosen)
+        path = self.confirm_output(path, player_live.record_path(path, chosen))
+        if not path:
+            return None, None
         settings.setValue("live/record_filter", chosen)
         settings.setValue("live/record_dir", os.path.dirname(path))
         return path, player_live.record_choice(chosen)[1]

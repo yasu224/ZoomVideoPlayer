@@ -6,11 +6,37 @@
   "prores": Apple ProRes 422 HQ (10bit 4:2:2。VideoToolbox、無ければ prores_ks)
   "hqx": Grass Valley HQX (FFmpeg で書けないので hqx_enc で符号にし、AVI に入れる。HqxWriter)
 """
+import io
 import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 
 import numpy as np
+
+from player_core import unmarked_is_bt709
+
+
+def output_path(path, exts):
+    """保存の画面で決めた path に、使える拡張子 exts のどれも付いていなければ先頭のものを付ける。"""
+    return path if os.path.splitext(path)[1].lower() in exts else path + exts[0]
+
+
+def remove_file(path):
+    """書きかけのファイルを消す。もう無い、ほかのソフトが開いている (Windows) などで消せなければ、そのままにする。"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def same_file(a, b):
+    """同じファイルか。大文字・小文字だけの違いやリンクも見分ける (macOS と Windows は区別しない)。"""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                          # どちらかがまだ無い
+        return False
+
 
 # ProRes 422 HQ は入力によらず 10bit 4:2:2 で書く (カメラの 8bit 4:2:0 も 4:2:2 に広げる)。
 # macOS は VideoToolbox (ProRes のハードウェアがある Apple シリコン (M1 Pro / Max 以降) ではハードウェア、
@@ -52,11 +78,17 @@ def encoder_candidates(kind, fmt=None, realtime=False, ten_bit=False):
     return [c for c in table if c[0] in av.codecs_available]
 
 
-def open_encoder(path, codec, pix, options, width, height, rate):
+# 色の情報 (FFmpeg の番号): 映像範囲の BT.709 と BT.601。書いた動画に印を付けないと、読む側は大きさから
+# 推測する (720 行より小さいと BT.601 とみなすことが多い) ので、拡大して小さく切り出した動画の色が変わって見える
+BT709 = {"color_range": 1, "colorspace": 1, "color_primaries": 1, "color_trc": 1}
+BT601 = {"color_range": 1, "colorspace": 6, "color_primaries": 6, "color_trc": 6}
+
+
+def open_encoder(path, codec, pix, options, width, height, rate, color=BT709):
     """path に codec で書き出す (入れ物, ストリーム) を開く。開けなければ例外 (作りかけのファイルは消す)。
 
     options に "crf" があるソフトの書き出しと ProRes (画質の段階で量が決まる) 以外は、画素数と fps に比べた量
-    (1080p 60fps で 60 Mbps ほど) にする。
+    (1080p 60fps で 60 Mbps ほど) にする。color は書いた動画に付ける色の情報 (値は変換しない)。
     """
     import av
     container = av.open(path, "w")
@@ -71,23 +103,22 @@ def open_encoder(path, codec, pix, options, width, height, rate):
         if codec == "prores_ks":
             stream.thread_type, stream.thread_count = "SLICE", 0     # コアの数だけ並べて書く
         stream.options = dict(options)
+        for name, value in color.items():        # 開いた後に入れても書かれない
+            setattr(stream.codec_context, name, value)
         stream.codec_context.open()              # ここで開けるか確かめる (VideoToolbox の ProRes など)
     except Exception:
         container.close()
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        remove_file(path)
         raise
     return container, stream
 
 
-def open_first(path, candidates, width, height, rate):
+def open_first(path, candidates, width, height, rate, color=BT709):
     """候補を上から開き、開けた (入れ物, ストリーム, 書き出し方式, 渡す形式) を返す。どれも開けなければ例外。"""
     errors = []
     for codec, pix, options in candidates:
         try:
-            container, stream = open_encoder(path, codec, pix, options, width, height, rate)
+            container, stream = open_encoder(path, codec, pix, options, width, height, rate, color)
             return container, stream, codec, pix
         except Exception as e:
             errors.append(f"{codec}: {e}")
@@ -99,8 +130,9 @@ class HqxWriter:
 
     コマ (PyAV の VideoFrame。どの形式でもよい) は 10bit (bits=12 なら 12bit) の YUV 4:2:2 にしてから hqx_enc で
     符号にする。形式の変換と符号にするのは workers 本のスレッドで並べて行う (C 版と FFmpeg の変換は GIL を手放す)。
-    符号にしたものは順に、いったん簡単な AVI (path + ".part") に書き、close() で FFmpeg の正しい AVI
-    (索引付き。2GB を超えても読める OpenDML) に入れ直す (符号にし直さないので、4K でも全体の 3% ほど)。
+    符号にしたものは順に、FFmpeg の AVI (索引付き。2GB を超えても読める OpenDML) へ直接入れる。
+    AVI には色の情報を書けず、読む側は大きさから推測する (720 行より小さいと BT.601)。渡すコマが BT.709 のままなら
+    from_bt709=True にすると、小さい動画は BT.601 に変換してから書く (録画。書き出しはフィルターで変換しておく)。
     write() は、先に渡したコマが workers + 2 を超えてたまると、古いものが符号になるまで待つ (4K の SDI 入力は 1 コマ
     33MB あるので、ためすぎない。workers + 2 で M1 の 4K 59.94fps に追いつく)。
     確かめてあるのは FFmpeg で読み戻せることだけで、EDIUS など Grass Valley の製品で読めるかは確かめていない。
@@ -108,15 +140,18 @@ class HqxWriter:
 
     QUALITY = 2   # 画質 (量子化の組の番号 0〜15。小さいほど細かい)。2 は 1080p 30fps で 150〜200 Mbps (hqx_enc の説明)
 
-    def __init__(self, path, width, height, rate, bits=10, workers=None):
+    def __init__(self, path, width, height, rate, bits=10, workers=None, from_bt709=False):
+        import av
+
         import hqx_enc
         self.path, self.width, self.height, self.bits = path, width, height, bits
         self.pix = f"yuv422p{bits}le"
         self.codec = "HQX (C 版)" if hqx_enc._native() else "HQX (numpy 版。遅い)"
+        self.to_bt601 = from_bt709 and not unmarked_is_bt709(height)
         self.workers = workers or max(1, min(8, os.cpu_count() or 1))
-        self._part = path + ".part"
-        self._raw = open(self._part, "wb")
-        self._raw.write(hqx_enc.avi_header(width, height, float(rate)))
+        self.rate = Fraction(rate)
+        self._out = av.open(path, "w", format="avi")
+        self._stream = None                   # 最初のコマで作る (_mux)
         self._pool = ThreadPoolExecutor(self.workers, thread_name_prefix="hqx")
         self._pending = deque()               # 符号にしている途中のコマ (古い順)
         self.written = 0
@@ -124,6 +159,8 @@ class HqxWriter:
     def _encode(self, frame):
         import hqx_enc
         w, h, cw = frame.width, frame.height, (frame.width + 1) // 2
+        if self.to_bt601:
+            frame = frame.reformat(format=self.pix, src_colorspace="ITU709", dst_colorspace="ITU601")
         if frame.format.name == "p210le" and self.bits == 10:
             # SDI 入力の 10bit 4:2:2 (Cb・Cr を交互に並べ、16 bit の上位に詰めたもの) は変換せずにそのまま読ませる
             # (変換すると 4K では 1 コマ数 ms かかり、59.94fps に追いつかずコマを捨てていた)
@@ -141,51 +178,45 @@ class HqxWriter:
         self._flush(self.workers + 2)
 
     def _flush(self, keep):
-        import hqx_enc
         while len(self._pending) > keep:
-            self._raw.write(hqx_enc.avi_chunk(self._pending.popleft().result()))
+            self._mux(self._pending.popleft().result())
             self.written += 1
 
+    def _mux(self, data):
+        """符号にした 1 コマを AVI に入れる。FFmpeg には HQX の書き出し方式が無くストリームを作れないので、
+        最初のコマだけの小さな AVI をメモリの中に作って読ませ、そのストリームを写して作る。"""
+        import av
+
+        import hqx_enc
+        if self._stream is None:
+            head = hqx_enc.avi_header(self.width, self.height, float(self.rate)) + hqx_enc.avi_chunk(data)
+            with av.open(io.BytesIO(head), format="avi") as template:
+                self._stream = self._out.add_stream_from_template(template.streams.video[0], opaque=True)
+        packet = av.Packet(data)
+        packet.pts = packet.dts = self.written
+        packet.time_base = 1 / self.rate
+        packet.is_keyframe = True             # HQX はどのコマもそれだけで読める
+        packet.stream = self._stream
+        self._out.mux(packet)
+
     def close(self, keep_pending=True):
-        """正しい AVI に入れ直して仕上げる。keep_pending なら残りのコマも書く。そうでなければ (途中で失敗したとき)
+        """索引を書いて仕上げる。keep_pending なら残りのコマも書く。そうでなければ (途中で失敗したとき)
         符号にしている途中のコマは捨て、それまでに書けた分だけを残す (録画は撮り直せないので、全部は消さない)。"""
         try:
             if keep_pending:
                 self._flush(0)
         finally:
-            self._stop_pool()
-        try:
-            self._remux()
-        finally:
-            self._remove(self._part)
+            self._stop()
 
     def cancel(self):
-        """書くのをやめて、書きかけ (一時ファイルと出来上がりのファイル) を消す。"""
-        self._stop_pool()
-        self._remove(self._part)
-        self._remove(self.path)
+        """書くのをやめて、書きかけのファイルを消す。"""
+        try:
+            self._stop()
+        finally:
+            remove_file(self.path)
 
-    def _stop_pool(self):
-        """まだ始まっていない符号化は取り消し、動いているものが終わるのを待って、一時ファイルを閉じる。"""
+    def _stop(self):
+        """まだ始まっていない符号化は取り消し、動いているものが終わるのを待って、ファイルを閉じる。"""
         self._pending.clear()
         self._pool.shutdown(wait=True, cancel_futures=True)
-        self._raw.close()
-
-    def _remux(self):
-        """一時的な AVI の HQX のコマを、そのまま (符号にし直さず) FFmpeg の AVI に入れ直す。"""
-        import av
-        with av.open(self._part, format="avi") as src, av.open(self.path, "w", format="avi") as dst:
-            ist = src.streams.video[0]
-            ost = dst.add_stream_from_template(ist, opaque=True)
-            for packet in src.demux(ist):
-                if packet.dts is None:
-                    continue
-                packet.stream = ost
-                dst.mux(packet)
-
-    @staticmethod
-    def _remove(path):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        self._out.close()

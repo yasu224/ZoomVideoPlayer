@@ -5,9 +5,9 @@ from fractions import Fraction
 
 import numpy as np
 
-from player_core import (WRAP, VideoSource, even_size, frame_size, gpu_format, hw_device, plane_sizes, plane_views,
+from player_core import (WRAP, VideoSource, attach_shared_memory, even_size, frame_size, gpu_format, hw_device, plane_sizes, plane_views,
                          probe_hw,
-                         texture_scale, write_frame, yuv_planes)
+                         texture_scale, unlink_shared_memory, write_frame, yuv_planes)
 from player_frames import BackFiller, Decoder, FrameCache, Picture
 from tests.videos import make_video, read_index_frame, read_index_picture, read_index_y
 
@@ -223,6 +223,17 @@ class BackFillerTest(unittest.TestCase):
             self.assertIsNone(filler.busy)
         finally:
             filler.close()
+
+
+class SharedMemoryTest(unittest.TestCase):
+    def test_unlink_twice_is_harmless(self):
+        """もう消えている共有メモリを消しても、例外にならない (Python 3.13 では標準の unlink が例外を出す)。"""
+        shm = attach_shared_memory(create_size=4096)
+        try:
+            unlink_shared_memory(shm)
+            unlink_shared_memory(shm)
+        finally:
+            shm.close()
 
 
 class DecoderProcessTest(unittest.TestCase):

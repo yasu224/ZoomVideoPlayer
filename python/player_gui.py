@@ -19,6 +19,7 @@ import time
 from collections import deque
 
 from player_core import END_OF_FILE, WRAP, VideoSource, even_size, gpu_format, probe_hw, probe_sw
+from player_encode import same_file
 from player_export import EXPORT_SIZES, Exporter, export_choice, export_filters, export_path, fit_size, visible_rect
 from player_frames import BackFiller, Decoder, FrameCache, make_picture
 import player_sdi
@@ -1272,7 +1273,7 @@ class MainWindow(LiveMixin, QMainWindow):
     # ---------- 書き出し ----------
     def export_range(self):
         """書き出す範囲 (最初のコマの秒, 最後のコマの秒)。A・B が無ければ動画の最初・最後のコマ。"""
-        last = max(0.0, self.src.duration - 0.5 / self.fps())
+        last = (self.frame_count() - 1) / self.fps()
         end = self.point_b if self.point_b is not None else last
         return self.loop_start(), min(end, last)
 
@@ -1282,6 +1283,15 @@ class MainWindow(LiveMixin, QMainWindow):
         if not v.has_image():
             return 0, 0, self.frame_w, self.frame_h
         return visible_rect(v.s, v.tx, v.ty, v.width(), v.height(), self.frame_w, self.frame_h)
+
+    def confirm_output(self, chosen, path):
+        """保存の画面で決めた名前 chosen に拡張子を付けて path になったとき、その名前のファイルがあれば上書きして
+        よいか聞く (保存の画面は chosen しか確かめていない)。やめるなら None。録画でも使う。"""
+        if path != chosen and os.path.exists(path):
+            answer = QMessageBox.question(self, "上書き", f"{path}\nはもうあります。上書きしますか？")
+            if answer != QMessageBox.Yes:
+                return None
+        return path
 
     def export_video(self):
         """A-B 区間 (無ければ全体) の、拡大中の範囲を動画に書き出す。解像度と保存先・形式を聞いてから、
@@ -1313,8 +1323,10 @@ class MainWindow(LiveMixin, QMainWindow):
         path, chosen = QFileDialog.getSaveFileName(self, "書き出しの保存先", default, ";;".join(filters), chosen)
         if not path:
             return
-        path = export_path(path, chosen)
-        if os.path.abspath(path) == os.path.abspath(self.path):
+        path = self.confirm_output(path, export_path(path, chosen))
+        if not path:
+            return
+        if same_file(path, self.path):
             QMessageBox.warning(self, "書き出し", "開いている動画と同じファイルには書き出せません。")
             return
         settings.setValue("export/filter", chosen)
